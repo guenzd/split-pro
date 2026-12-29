@@ -8,8 +8,8 @@
   --border: #dce5ea;
   --control-border: #71818b;
   --border-soft: #e5edf2;
-  --brand: #c8f538;
-  --brand-hover: #b9e62b;
+  --brand: #cdee69;
+  --brand-hover: #bfdf5b;
   --brand-light: #d7fa67;
   --brand-ink: #436a35;
   --brand-soft: #eef9d9;
@@ -104,7 +104,7 @@ textarea:focus-visible {
   --canvas: #242424;
   --surface: #2b2b2b;
   --surface-muted: #303030;
-  --ink: #d8d8d8;
+  --ink: #f7f7f7;
   --text: #d1d1d1;
   --muted: #b0b0b0;
   --border: #404040;
@@ -124,10 +124,10 @@ textarea:focus-visible {
   --balance-credit: #b4c98b;
   --balance-debit: #e09690;
   --on-brand: #202717;
-  --focus: #78b1c7;
+  --focus: #9cd9f0;
   --shadow-card: 0 7px 24px rgb(0 0 0 / 24%);
   --shadow-brand: 0 4px 12px rgb(0 0 0 / 30%);
-  --focus-shadow: 0 0 0 3px rgb(78 144 167 / 38%);
+  --focus-shadow: 0 0 0 3px rgb(156 217 240 / 30%);
   color-scheme: dark;
 }
 .topbar {
@@ -161,7 +161,7 @@ textarea:focus-visible {
   place-items: center;
   color: var(--on-brand);
   font-weight: 800;
-  background: linear-gradient(140deg, var(--brand-light), var(--brand));
+  background: var(--brand) linear-gradient(140deg, var(--brand-light), var(--brand));
   box-shadow: var(--shadow-brand);
 }
 .account-label {
@@ -1995,7 +1995,7 @@ select:focus,
 }
 .payment-detail-amount {
   margin: 0;
-  color: var(--text);
+  color: var(--ink);
   font-size: 26px;
   font-weight: 750;
   font-variant-numeric: tabular-nums;
@@ -3151,8 +3151,6 @@ select:focus,
     padding-top: calc(16px + env(safe-area-inset-top));
     padding-bottom: calc(21px + env(safe-area-inset-bottom));
     border-radius: 0;
-  }
-  .expense-modal-backdrop .settlement-modal {
     align-content: start;
   }
   .app-modal {
@@ -3173,6 +3171,24 @@ select:focus,
   }
   .settle-button {
     padding: 0 10px;
+  }
+  /* Keep editable controls at 16px to prevent Safari's focus zoom. */
+  .app-shell :is(input:not([type='checkbox'], [type='radio']), select, textarea) {
+    font-size: 16px;
+  }
+  .app-shell
+    :is(.expense-form, .payment-edit-form, .settlement-modal)
+    :is(input:not([type='checkbox'], [type='radio']), select) {
+    min-height: 42px;
+    min-width: 0;
+    padding-inline: 9px;
+  }
+  .expense-form,
+  .payment-edit-form {
+    gap: 7px;
+  }
+  .payment-edit-form {
+    padding: 12px;
   }
   .expense-form {
     padding: 16px;
@@ -3365,4 +3381,11 @@ select:focus,
 .app-shell[data-theme='light']
   .icon-button:is(:hover, :active, [aria-pressed='true']):not(:disabled):not(.danger-button) {
   color: var(--brand-ink) !important;
+}
+
+.app-shell[data-theme='dark'] .workspace .group-option:hover {
+  background: var(--surface-muted);
+}
+.app-shell[data-theme='dark'] .workspace .group-option.selected:hover {
+  background: var(--brand-soft-strong);
 }

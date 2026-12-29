@@ -117,6 +117,17 @@ async function expectHoverContrast(page: Page, scope: string) {
   }
 }
 
+async function expectCompactTransactionControls(dialog: ReturnType<Page['locator']>) {
+  const oversized = await dialog
+    .locator('button:visible, input:visible, select:visible')
+    .evaluateAll((controls) =>
+      controls
+        .filter((control) => control.getBoundingClientRect().height > 56)
+        .map((control) => control.getAttribute('aria-label') || control.id || control.textContent),
+    );
+  expect(oversized).toEqual([]);
+}
+
 async function openPaymentEditor(page: Page, row: ReturnType<Page['locator']>) {
   await row.locator('.expense-row-trigger').click();
   await page.getByRole('dialog').getByRole('button', { name: 'Zahlung bearbeiten' }).click();
@@ -361,7 +372,9 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await expect(page.locator('.app-shell')).toHaveAttribute('data-theme', 'dark');
   await expect(page.locator('.account-label')).toHaveCSS('color', 'rgb(176, 176, 176)');
   await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#242424');
-  await expect(page.locator('.brand')).toHaveCSS('color', 'rgb(216, 216, 216)');
+  await expect(page.locator('.brand')).toHaveCSS('color', 'rgb(247, 247, 247)');
+  await expect(page.locator('.app-shell')).toHaveCSS('--focus', '#9cd9f0');
+  await expectHoverContrast(page, '.app-shell');
   const darkThemeContrast = await themeContrast(page);
   expect(darkThemeContrast.text).toBeGreaterThanOrEqual(4.5);
   expect(darkThemeContrast.nonText).toBeGreaterThanOrEqual(3);
@@ -577,6 +590,12 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await expect(
     createExpenseDialog.getByRole('button', { name: 'Ausgabe speichern' }),
   ).toBeVisible();
+  const descriptionInput = createExpenseDialog.getByLabel('Beschreibung');
+  await descriptionInput.click();
+  await expect(descriptionInput).toBeFocused();
+  await expect(descriptionInput).toHaveCSS('font-size', '16px');
+  await expect(descriptionInput).toHaveCSS('height', '42px');
+  await expectCompactTransactionControls(createExpenseDialog);
   const dateInputWidth = await page
     .locator('#expense-date')
     .evaluate((element) => element.getBoundingClientRect().width);
@@ -595,11 +614,11 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
       }),
     );
   for (const colors of darkFormColors) {
-    expect(colors.color).toBe('rgb(216, 216, 216)');
+    expect(colors.color).toBe('rgb(247, 247, 247)');
     expect(colors.background).toBe('rgb(43, 43, 43)');
     expect(colors.scheme).toBe('dark');
   }
-  expect(darkFormColors[0]?.dateText).toBe('rgb(216, 216, 216)');
+  expect(darkFormColors[0]?.dateText).toBe('rgb(247, 247, 247)');
   await page.getByLabel('Beschreibung').fill('Mobiles Abendessen');
   await page.getByLabel('Betrag').fill('19,99');
   await expect(page.getByRole('button', { name: 'Bezahler ändern' })).toContainText('dir');
@@ -894,6 +913,7 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
     .click();
   const personalSettlementDialog = page.getByRole('dialog', { name: 'Zahlung erfassen' });
   await expect(personalSettlementDialog).toBeVisible();
+  await expectCompactTransactionControls(personalSettlementDialog);
   await expect(personalSettlementDialog.getByLabel('Datum', { exact: true })).toBeVisible();
   expect(
     await personalSettlementDialog.evaluate((element) => element.getBoundingClientRect().top),
@@ -964,10 +984,11 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
     .locator('.expense-month-group > ul > li')
     .filter({ hasText: 'Gleiche Aufteilung' });
   await openPaymentEditor(page, equalRow);
+  await expectCompactTransactionControls(page.getByRole('dialog'));
   await page.getByLabel('Betrag', { exact: true }).fill('8,01');
   await page.getByRole('button', { name: 'Änderungen speichern' }).click();
-  await expect(page.getByRole('dialog', { name: 'Zahlung bearbeiten' })).toContainText('8,01 €');
-  await page.getByRole('button', { name: 'Dialog schließen' }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(equalRow).toContainText('8,01 €');
   await page.getByRole('button', { name: 'Änderungen', exact: true }).click();
   const amountOnlyLog = page.locator('.audit-log-list > li').filter({
     has: page.getByText('Zahlung bearbeitet: Gleiche Aufteilung', { exact: true }),
@@ -992,16 +1013,10 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await page.getByLabel('Wiederholung', { exact: true }).selectOption('MONTHLY');
   await page.getByLabel('Nächste Zahlung').fill('2027-01-15');
   await page.getByRole('button', { name: 'Änderungen speichern' }).click();
-  await expect(page.getByRole('dialog', { name: 'Zahlung bearbeiten' })).toBeVisible();
-  await expect(
-    page
-      .getByRole('dialog', { name: 'Zahlung bearbeiten' })
-      .getByText('Gleiche Aufteilung bearbeitet'),
-  ).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(equalRow).toContainText('Gleiche Aufteilung bearbeitet');
   await expect(page.getByText('Monatlich', { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/wiederholt monatlich/i)).toHaveCount(0);
-  await expectCloseAlignment(page.getByRole('dialog').locator('.modal-heading'), 'start');
-  await page.getByRole('button', { name: 'Dialog schließen' }).click();
   const updateNotice = page.locator('.content > .success-notice');
   await expect(updateNotice).toContainText('Zahlung aktualisiert.');
   await expectCloseAlignment(updateNotice, 'center');
@@ -1046,6 +1061,9 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   /* eslint-disable no-await-in-loop -- All sizes are checked in the same live dialog. */
   for (const width of [320, 390, 600, 1440]) {
     await page.setViewportSize({ width, height: 844 });
+    if (width <= 600) {
+      await expectCompactTransactionControls(page.locator('.create-expense-modal'));
+    }
     const dimensions = await page.locator('.create-expense-modal').evaluate((modal) => ({
       scroll: modal.scrollWidth,
       visible: modal.clientWidth,

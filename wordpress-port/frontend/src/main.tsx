@@ -2350,7 +2350,7 @@ const App = () => {
         },
       );
       const recurrenceStopped = updateSeries && !recurring;
-      if (splitType === 'SETTLEMENT' && !updateSeries) {
+      if (!updateSeries) {
         closeExpenseEditor();
       }
       setNotice(

@@ -1,5 +1,7 @@
 # SplitPro WordPress port
 
+The app palette is inspired by the [Smyck Color Scheme by hukl](https://github.com/hukl/Smyck-Color-Scheme/).
+
 Phase 1 contains the portable core schema for users, groups, memberships, expenses, and participants plus the canonical directed-balance query. `{prefix}` is replaced with `$wpdb->prefix` after validating the prefix against WordPress's identifier rules. Balance bounds are UTC `DATETIME(6)`: inclusive start, exclusive end. For unbounded sides, the repository supplies a wide date boundary because nullable prepared date parameters are not typed consistently across PostgreSQL and MySQL. Amounts remain signed minor-unit `BIGINT` values.
 
 Run the same fixture set against all three databases with the Apple Container CLI:

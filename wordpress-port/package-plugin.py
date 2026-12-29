@@ -16,6 +16,23 @@ REQUIRED = (
     "splitpro/assets/fonts/Inter-LICENSE.txt",
 )
 
+RELEASES_TO_KEEP = 10
+RELEASE_NAME = re.compile(r"splitpro-([0-9]+)\.([0-9]+)\.([0-9]+)\.zip")
+
+
+def prune_old_releases(directory: Path) -> None:
+    releases = []
+    for path in directory.iterdir():
+        match = RELEASE_NAME.fullmatch(path.name)
+        if match and not path.is_symlink() and path.is_file():
+            version = tuple(map(int, match.groups()))
+            releases.append((version, path))
+
+    releases.sort(reverse=True)
+    for _, path in releases[RELEASES_TO_KEEP:]:
+        path.unlink(missing_ok=True)
+        print(f"Removed old release {path.name}")
+
 
 def plugin_version() -> str:
     source = (PLUGIN / "splitpro.php").read_text(encoding="utf-8")
@@ -57,6 +74,7 @@ def main() -> None:
                 f"top_level={sorted(top_level)})"
             )
     print(f"Created {output} ({output.stat().st_size:,} bytes)")
+    prune_old_releases(output.parent)
 
 
 if __name__ == "__main__":
