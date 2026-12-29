@@ -97,5 +97,10 @@
       }
     }
   ],
-  "ignorePatterns": ["prisma/seed.ts", "src/components/ui/*", ".agents/skills/**"]
+  "ignorePatterns": [
+    "prisma/seed.ts",
+    "src/components/ui/*",
+    ".agents/skills/**",
+    "wordpress-port/splitpro/assets/**"
+  ]
 }

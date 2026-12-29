@@ -16,6 +16,10 @@
 /prisma/db.sqlite
 /prisma/db.sqlite-journal
 
+# Private Splitwise export and its local anonymized test copy
+/docs/splitwise_backup*.json
+/wordpress-port/splitpro/tests/splitwise_backup*.json
+
 # uploads
 /uploads
 

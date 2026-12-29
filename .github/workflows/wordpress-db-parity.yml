@@ -1,0 +1,34 @@
+name: WordPress database parity
+
+on:
+  pull_request:
+  push:
+    branches: [main, wordpress-port]
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: PostgreSQL, MariaDB, and MySQL SQL parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install PHP with database drivers
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_mysql, pdo_pgsql
+
+      - name: Run database parity fixtures
+        env:
+          PHASE1_CONTAINER_CLI: docker
+        run: sh wordpress-port/tests/apple-container-phase1.sh test
+
+      - name: Remove disposable database containers
+        if: always()
+        env:
+          PHASE1_CONTAINER_CLI: docker
+        run: sh wordpress-port/tests/apple-container-phase1.sh stop

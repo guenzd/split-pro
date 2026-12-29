@@ -1,0 +1,30 @@
+{
+  "index.html": {
+    "file": "assets/index-C3738dsH.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "dynamicImports": [
+      "src/excelExport.ts"
+    ],
+    "css": [
+      "assets/index-lkEWJYp7.css"
+    ],
+    "assets": [
+      "assets/InterVariable-DiVDrmQJ.woff2"
+    ]
+  },
+  "src/assets/fonts/InterVariable.woff2": {
+    "file": "assets/InterVariable-DiVDrmQJ.woff2",
+    "src": "src/assets/fonts/InterVariable.woff2"
+  },
+  "src/excelExport.ts": {
+    "file": "assets/excelExport-fy8mcgmX.js",
+    "name": "excelExport",
+    "src": "src/excelExport.ts",
+    "isDynamicEntry": true,
+    "imports": [
+      "index.html"
+    ]
+  }
+}

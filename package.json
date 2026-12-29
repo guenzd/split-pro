@@ -16,6 +16,10 @@
     "dev": "next dev",
     "postinstall": "prisma generate",
     "generate": "prisma generate",
+    "build:wordpress": "vite build --config wordpress-port/frontend/vite.config.ts",
+    "test:wordpress-math": "node --experimental-strip-types --test wordpress-port/frontend/tests/splitCalculations.test.ts",
+    "dev:wordpress": "vite --config wordpress-port/frontend/vite.config.ts",
+    "test:wordpress-e2e": "playwright test --config wordpress-port/frontend/playwright.config.ts",
     "lint": "oxlint",
     "start": "sleep 3 && pnpm prisma:prod && next start",
     "start-with-latest-migrations": "prisma migrate deploy && next start",
@@ -31,6 +35,7 @@
     "test:e2e:db:down": "tsx scripts/test-db.ts down e2e",
     "test:integration": "jest --config jest.integration.config.ts",
     "test:integration:watch": "jest --config jest.integration.config.ts --watch",
+    "test:wordpress-db-parity": "sh wordpress-port/tests/apple-container-phase1.sh test",
     "test:e2e": "PWTEST_CACHE_DIR=node_modules/.cache/playwright playwright test",
     "test:docker": "bash scripts/test-production-compose.sh",
     "prepare": "husky"
@@ -98,16 +103,18 @@
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.0",
     "@testing-library/user-event": "^14.6.1",
+    "@trpc/openapi": "11.18.0-alpha",
     "@types/formidable": "^3.4.6",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.15.21",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@types/web-push": "^3.6.3",
-    "@trpc/openapi": "11.18.0-alpha",
+    "@vitejs/plugin-react": "^6.3.1",
     "babel-plugin-react-compiler": "^1.0.0",
     "cross-env": "^10.1.0",
     "esbuild": "^0.25.12",
+    "exceljs": "4.4.0",
     "husky": "^9.1.7",
     "jest": "30.5.2",
     "jest-environment-jsdom": "30.5.2",
@@ -124,7 +131,8 @@
     "tailwindcss": "^4.1.10",
     "ts-node": "^10.9.2",
     "tsx": "^4.7.1",
-    "typescript": "~5.7.2"
+    "typescript": "~5.7.2",
+    "vite": "^8.4.5"
   },
   "ct3aMetadata": {
     "initVersion": "7.25.2"
