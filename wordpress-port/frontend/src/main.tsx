@@ -10,6 +10,7 @@ import {
 } from '@tanstack/react-query';
 import type { SplitProExport } from './excelExport';
 import './style.css';
+import { splitHttpLinks } from './linkifyText';
 import { maximumUsefulSettlementAmount, simplifyGroupBalances } from './simplifyBalances';
 import {
   type ExpenseSplitType,
@@ -116,6 +117,7 @@ interface Expense {
 interface AuditEvent {
   id: number;
   expense_id: string | null;
+  expense_group_id: number | null;
   actor_name: string;
   action: string;
   summary: string;
@@ -656,18 +658,39 @@ function auditChangeLines(event: AuditEvent, memberNames: Map<number, string>): 
   });
 }
 
+function CommentText({ text }: { text: string }) {
+  return splitHttpLinks(text).map((part, index) =>
+    part.href ? (
+      <a
+        // oxlint-disable-next-line react/no-array-index-key -- Link slices are stateless and keyed by their position in this text.
+        key={index}
+        href={part.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="comment-link"
+      >
+        {part.text}
+      </a>
+    ) : (
+      part.text
+    ),
+  );
+}
+
 const AuditLogList = ({
   events,
   loading,
   error,
   memberNames,
   renderContext,
+  onOpenExpense,
 }: {
   events: AuditEvent[];
   loading: boolean;
   error: boolean;
   memberNames: Map<number, string>;
   renderContext?: (event: AuditEvent) => React.ReactNode;
+  onOpenExpense?: (groupId: number, expenseId: string) => void;
 }) => {
   if (loading) {
     return <p role="status">{t('Änderungen werden geladen …')}</p>;
@@ -687,7 +710,23 @@ const AuditLogList = ({
       {events.map((event) => (
         <li key={event.id}>
           <div className="audit-log-heading">
-            <strong>{auditSummary(event.summary)}</strong>
+            <strong>
+              {onOpenExpense && event.expense_group_id && event.expense_id ? (
+                <button
+                  className="audit-expense-link"
+                  type="button"
+                  onClick={() => {
+                    if (event.expense_group_id && event.expense_id) {
+                      onOpenExpense(event.expense_group_id, event.expense_id);
+                    }
+                  }}
+                >
+                  {auditSummary(event.summary)}
+                </button>
+              ) : (
+                auditSummary(event.summary)
+              )}
+            </strong>
             <time dateTime={`${event.created_at.replace(' ', 'T')}Z`}>
               {auditDateLabel(event.created_at)}
             </time>
@@ -699,7 +738,7 @@ const AuditLogList = ({
           ))}
           {event.comment && (
             <p className="audit-log-comment">
-              {t('Kommentar:')} {event.comment}
+              {t('Kommentar:')} <CommentText text={event.comment} />
             </p>
           )}
         </li>
@@ -1740,19 +1779,21 @@ const App = () => {
     viewingExpenseId === detailExpense?.id ? detailExpense?.mirror_payment : null;
   const mirrorGroup = groups.find((group) => group.id === mirrorPayment?.group_id);
 
-  async function openMirrorPayment(mirrorGroupId: number, expenseId: string) {
+  async function openPaymentInGroup(targetGroupId: number, expenseId: string) {
     setBusy(true);
     setError('');
     try {
       await queryClient.fetchQuery({
-        queryKey: ['group', mirrorGroupId, 'expense-detail', expenseId],
-        queryFn: () => api<Expense>(`groups/${mirrorGroupId}/expenses/${expenseId}`),
+        queryKey: ['group', targetGroupId, 'expense-detail', expenseId],
+        queryFn: () => api<Expense>(`groups/${targetGroupId}/expenses/${expenseId}`),
       });
-      openGroup(mirrorGroupId);
+      if (targetGroupId !== selectedGroupId) {
+        openGroup(targetGroupId);
+      }
       setViewingExpenseId(expenseId);
     } catch (reason) {
       setError(
-        reason instanceof Error ? reason.message : t('Spiegelzahlung konnte nicht geladen werden.'),
+        reason instanceof Error ? reason.message : t('Zahlung konnte nicht geladen werden.'),
       );
     } finally {
       setBusy(false);
@@ -4758,6 +4799,9 @@ const App = () => {
                             loading={groupAuditQuery.isLoading}
                             error={groupAuditQuery.isError}
                             memberNames={memberNames}
+                            onOpenExpense={(auditGroupId, expenseId) =>
+                              void openPaymentInGroup(auditGroupId, expenseId)
+                            }
                           />
                         </section>
                       ) : (
@@ -5126,7 +5170,7 @@ const App = () => {
                 type="button"
                 className="secondary-button"
                 disabled={busy}
-                onClick={() => void openMirrorPayment(mirrorPayment.group_id, mirrorPayment.id)}
+                onClick={() => void openPaymentInGroup(mirrorPayment.group_id, mirrorPayment.id)}
               >
                 {t('Spiegelzahlung in')} {mirrorGroup.name} {t('öffnen')}
               </button>
@@ -5748,7 +5792,7 @@ const App = () => {
                 <ul className="modal-comment-list">
                   {comments.map((comment) => (
                     <li className="expense-comment" key={comment.id}>
-                      <strong>{comment.author_name}</strong> {comment.body}
+                      <strong>{comment.author_name}</strong> <CommentText text={comment.body} />
                     </li>
                   ))}
                 </ul>
@@ -5790,27 +5834,29 @@ const App = () => {
                 </form>
               )}
             </section>
-            <section className="modal-section" aria-labelledby="expense-audit-title">
+            <div className="modal-section">
               <div className="modal-section-heading">
-                <h3 id="expense-audit-title">{t('Änderungsverlauf')}</h3>
                 <button
                   className="secondary-button compact-button"
                   type="button"
                   aria-expanded={paymentAuditOpen}
+                  aria-controls="expense-audit-panel"
                   onClick={() => setPaymentAuditOpen((open) => !open)}
                 >
-                  {paymentAuditOpen ? t('Verlauf schließen') : t('Verlauf anzeigen')}
+                  {paymentAuditOpen ? t('Änderungen ausblenden') : t('Änderungen anzeigen')}
                 </button>
               </div>
-              {paymentAuditOpen && (
-                <AuditLogList
-                  events={paymentAuditQuery.data ?? []}
-                  loading={paymentAuditQuery.isLoading}
-                  error={paymentAuditQuery.isError}
-                  memberNames={memberNames}
-                />
-              )}
-            </section>
+              <div id="expense-audit-panel" hidden={!paymentAuditOpen}>
+                {paymentAuditOpen && (
+                  <AuditLogList
+                    events={paymentAuditQuery.data ?? []}
+                    loading={paymentAuditQuery.isLoading}
+                    error={paymentAuditQuery.isError}
+                    memberNames={memberNames}
+                  />
+                )}
+              </div>
+            </div>
           </section>
         </div>
       )}

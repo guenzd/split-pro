@@ -63,9 +63,18 @@ function splitpro_list_group_audit_log(WP_REST_Request $request): array|WP_Error
             $seriesRootId
         ), ARRAY_A);
     } else {
+        $personId = splitpro_current_person_id();
+        if (is_wp_error($personId)) {
+            return $personId;
+        }
         $rows = $wpdb->get_results($wpdb->prepare(
-            "SELECT id, expense_id, actor_name, action, summary, details, comment, created_at FROM {$table} " .
-            'WHERE group_id = %d ORDER BY created_at DESC, id DESC LIMIT 100',
+            "SELECT a.id, a.expense_id, a.actor_name, a.action, a.summary, a.details, a.comment, a.created_at,
+                m.group_id AS expense_group_id
+             FROM {$table} a
+             LEFT JOIN {$wpdb->prefix}splitpro_expenses e ON e.id = a.expense_id AND e.deleted_at IS NULL
+             LEFT JOIN {$wpdb->prefix}splitpro_group_members m ON m.group_id = e.group_id AND m.user_id = %d
+             WHERE a.group_id = %d ORDER BY a.created_at DESC, a.id DESC LIMIT 100",
+            $personId,
             $groupId
         ), ARRAY_A);
     }
@@ -81,6 +90,7 @@ function splitpro_audit_event(array $row): array
     return [
         'id' => (int) $row['id'],
         'expense_id' => null === $row['expense_id'] ? null : (string) $row['expense_id'],
+        'expense_group_id' => isset($row['expense_group_id']) ? (int) $row['expense_group_id'] : null,
         'actor_name' => (string) $row['actor_name'],
         'action' => (string) $row['action'],
         'summary' => (string) $row['summary'],

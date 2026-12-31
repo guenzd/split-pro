@@ -1,6 +1,6 @@
 {
   "index.html": {
-    "file": "assets/index-BIz3jVaD.js",
+    "file": "assets/index-C0otwz6C.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -8,7 +8,7 @@
       "src/excelExport.ts"
     ],
     "css": [
-      "assets/index-J2QTbzBd.css"
+      "assets/index-BGqsGfWZ.css"
     ],
     "assets": [
       "assets/InterVariable-DiVDrmQJ.woff2"
@@ -19,7 +19,7 @@
     "src": "src/assets/fonts/InterVariable.woff2"
   },
   "src/excelExport.ts": {
-    "file": "assets/excelExport-CM4PrZeG.js",
+    "file": "assets/excelExport-CDzX8NxG.js",
     "name": "excelExport",
     "src": "src/excelExport.ts",
     "isDynamicEntry": true,

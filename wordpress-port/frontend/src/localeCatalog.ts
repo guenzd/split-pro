@@ -605,8 +605,7 @@ export const localeCatalog: Record<string, [string, string]> = {
   'Kommentare werden geladen …': ['Loading comments…', 'Chargement des commentaires…'],
   'Kommentar hinzufügen': ['Add comment', 'Ajouter un commentaire'],
   'Kommentar speichern': ['Save comment', 'Enregistrer le commentaire'],
-  Änderungsverlauf: ['Change history', 'Historique des modifications'],
-  'Verlauf schließen': ['Close history', 'Fermer l’historique'],
+  'Änderungen ausblenden': ['Hide changes', 'Masquer les modifications'],
   'Bilanzdetails schließen': ['Close balance details', 'Fermer le détail du solde'],
   'Mit allen Mitgliedern ausgeglichen.': [
     'Settled with all members.',
@@ -716,7 +715,7 @@ export const localeCatalog: Record<string, [string, string]> = {
   '· EZB-Kurs vom {0}': ['· ECB rate from {0}', '· taux BCE du {0}'],
   'Geteilt mit': ['Split with', 'Partagé avec'],
   Niemand: ['Nobody', 'Personne'],
-  'Verlauf anzeigen': ['Show history', 'Afficher l’historique'],
+  'Änderungen anzeigen': ['Show changes', 'Afficher les modifications'],
   'Maximal sinnvoll: {0}': ['Recommended maximum: {0}', 'Maximum recommandé : {0}'],
   '{0} zahlt': ['{0} pays', '{0} paie'],
   '{0} Personen zahlen': ['{0} people pay', '{0} personnes paient'],

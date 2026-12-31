@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SplitPro
  * Description: WordPress port of SplitPro expense sharing.
- * Version: 0.57.0
+ * Version: 0.59.0
  * Requires PHP: 8.3
  * License: MIT
  */

@@ -1789,8 +1789,7 @@ select:focus,
   padding-top: 14px;
   border-top: 1px solid var(--border-soft);
 }
-.group-audit-panel h3,
-.modal-section-heading h3 {
+.group-audit-panel h3 {
   margin: 0;
 }
 .audit-log-list {
@@ -1816,6 +1815,20 @@ select:focus,
   gap: 4px 12px;
   color: var(--text);
 }
+.audit-expense-link {
+  min-height: 32px;
+  padding: 3px 0;
+  border: 0;
+  color: var(--brand-ink);
+  background: transparent;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+.audit-expense-link:hover {
+  color: var(--ink);
+}
 .audit-log-heading time {
   color: var(--muted);
   font-size: 14px;
@@ -1823,6 +1836,15 @@ select:focus,
 .audit-log-list small {
   color: var(--text);
   overflow-wrap: anywhere;
+}
+.app-shell .comment-link {
+  color: var(--brand-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+.app-shell .comment-link:hover {
+  color: var(--ink);
 }
 .audit-log-comment {
   margin: 3px 0 0;

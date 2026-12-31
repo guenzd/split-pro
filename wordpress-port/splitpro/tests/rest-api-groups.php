@@ -358,7 +358,7 @@ try {
             'load move audit'
         );
         if (!array_filter($moveLog, static fn (array $entry): bool =>
-            'expense_moved' === $entry['action'] && $movable['id'] === $entry['expense_id'])) {
+            'expense_moved' === $entry['action'] && $movable['id'] === $entry['expense_id'] && $targetGroupId === $entry['expense_group_id'])) {
             throw new RuntimeException('The moved expense is missing from a group audit log.');
         }
     }

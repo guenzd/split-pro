@@ -661,6 +661,20 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await expect(creationLog).not.toContainText(
     /→|Beschreibung:|Währung:|Aufteilung:|Wiederholung:|Nächste Zahlung:/,
   );
+  const openAuditExpense = creationLog.getByRole('button', {
+    name: 'Zahlung erstellt: Mobiles Abendessen',
+    exact: true,
+  });
+  const auditExpense = page.getByRole('dialog', { name: 'Mobiles Abendessen', exact: true });
+  await openAuditExpense.click();
+  await expect(auditExpense).toBeVisible();
+  await auditExpense.getByRole('button', { name: 'Details schließen' }).click();
+  await expect(creationLog).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await openAuditExpense.press('Enter');
+  await expect(auditExpense).toBeVisible();
+  await auditExpense.getByRole('button', { name: 'Details schließen' }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole('button', { name: 'Buchungen', exact: true }).click();
   const searchToggle = page.getByRole('button', { name: 'Zahlungen suchen' });
   const searchBox = page.getByRole('searchbox', { name: 'Zahlungen suchen' });
@@ -972,9 +986,23 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await page.locator('.group-option').filter({ hasText: groupName }).click();
   await openPaymentEditor(page, usdRow);
-  await page.getByLabel('Kommentar hinzufügen').fill('Der Beleg ist vollständig.');
+  await page
+    .getByLabel('Kommentar hinzufügen')
+    .fill('Der Beleg ist vollständig (https://example.test/beleg). FTP: ftp://example.test/archiv');
+
   await page.getByRole('button', { name: 'Kommentar speichern' }).click();
-  await expect(page.getByText('Der Beleg ist vollständig.')).toBeVisible();
+  const receiptComment = page
+    .locator('.expense-comment')
+    .filter({ hasText: 'Der Beleg ist vollständig' });
+  await expect(receiptComment).toBeVisible();
+  const commentLink = receiptComment.getByRole('link', {
+    name: 'https://example.test/beleg',
+    exact: true,
+  });
+  await expect(commentLink).toHaveAttribute('href', 'https://example.test/beleg');
+  await expect(commentLink).toHaveAttribute('target', '_blank');
+  await expect(commentLink).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(receiptComment.getByRole('link')).toHaveCount(1);
   await page.getByRole('button', { name: 'Dialog schließen' }).click();
   await page.getByRole('button', { name: /Ausgabe erfassen/ }).click();
   await page.getByLabel('Beschreibung').fill('Gleiche Aufteilung');
@@ -1193,10 +1221,13 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
     page,
     page.locator('.expense-month-group > ul > li').filter({ hasText: 'Wiederkehrender Beitrag' }),
   );
-  await page.getByRole('button', { name: 'Verlauf anzeigen' }).click();
+  await expect(page.getByRole('heading', { name: 'Änderungsverlauf' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Änderungen anzeigen' }).click();
   await expect(page.locator('.audit-log-list')).toContainText(
     'Serie bearbeitet: Wiederkehrender Beitrag aktualisiert',
   );
+  await page.getByRole('button', { name: 'Änderungen ausblenden' }).click();
+  await expect(page.locator('#expense-audit-panel')).toBeHidden();
   await page.getByRole('button', { name: 'Dialog schließen' }).click();
   await openPaymentEditor(
     page,
