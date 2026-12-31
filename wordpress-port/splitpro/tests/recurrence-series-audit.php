@@ -81,8 +81,8 @@ function splitpro_recurrence_series_audit_test(): void
             'exchange_rate' => null,
             'exchange_rate_date' => null,
             'participants' => [
-                ['user_id' => $ownerId, 'amount' => -500],
-                ['user_id' => (int) $otherUserId, 'amount' => 500],
+                ['user_id' => $ownerId, 'amount' => 500],
+                ['user_id' => (int) $otherUserId, 'amount' => -500],
             ],
             'payers' => [['user_id' => $ownerId, 'amount' => 1000]],
         ];
@@ -138,8 +138,8 @@ function splitpro_recurrence_series_audit_test(): void
             'amount' => 2000,
             'payers' => [['user_id' => $ownerId, 'amount' => 2000]],
             'participants' => [
-                ['user_id' => $ownerId, 'amount' => -1000],
-                ['user_id' => (int) $otherUserId, 'amount' => 1000],
+                ['user_id' => $ownerId, 'amount' => 1000],
+                ['user_id' => (int) $otherUserId, 'amount' => -1000],
             ],
             'repeat_interval' => 'MONTHLY',
             'next_repeat' => '2026-02-15',

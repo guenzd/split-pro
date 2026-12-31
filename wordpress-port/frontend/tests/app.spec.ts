@@ -552,13 +552,21 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await expect(page.locator('.page-heading .eyebrow')).toHaveCount(0);
   await expect(page.locator('.page-heading .own-balance-inline')).toBeVisible();
   await expect(page.locator('.own-balance-inline')).toContainText('Alles ausgeglichen');
-  await expect(page.getByRole('link', { name: /Bilanz ansehen/ })).toHaveCount(0);
+  const openGroupBalance = page.getByRole('button', { name: /Bilanz ansehen/ });
+  const groupBalanceDialog = page.getByRole('dialog', { name: 'Gruppenbilanz', exact: true });
+  await expect(openGroupBalance).toBeHidden();
   await expect(page.getByText('GRUPPENBILANZ', { exact: true })).toBeVisible();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator('.own-balance-inline')).toBeHidden();
   await expect(page.locator('.own-balance-card')).toBeVisible();
-  await expect(page.locator('.own-balance-card')).toHaveAttribute('href', '#group-balances');
+  await expect(page.locator('#group-balances')).toBeHidden();
+  const beforeBalanceScroll = await page.evaluate(() => window.scrollY);
+  await openGroupBalance.click();
+  await expect(groupBalanceDialog).toBeVisible();
+  expect(await page.evaluate(() => window.scrollY)).toBe(beforeBalanceScroll);
+  await groupBalanceDialog.getByRole('button', { name: 'Dialog schließen' }).click();
+  await expect(groupBalanceDialog).toBeHidden();
   await page.getByRole('button', { name: 'Einstellungen' }).click();
   await (await openMemberInvite(page)).fill(memberEmail);
   await page.getByRole('button', { name: 'Hinzufügen', exact: true }).click();
@@ -665,7 +673,10 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await page.getByRole('searchbox', { name: 'Zahlungen suchen' }).fill('gibts nicht');
   await expect(page.getByText('Keine passenden Zahlungen.')).toBeVisible();
   const searchUserId = await page.evaluate(() => window.splitproConfig.currentUserId);
-  await page.route('**/expenses*search=Alte%20Zahlung%20aus%202018', async (route) => {
+  const archivedSearch = (url: URL) =>
+    (url.searchParams.get('rest_route') ?? url.pathname).endsWith('/expenses') &&
+    url.searchParams.get('search') === 'Alte Zahlung aus 2018';
+  await page.route(archivedSearch, async (route) => {
     await route.fulfill({
       json: [
         {
@@ -694,7 +705,7 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   });
   await page.getByRole('searchbox', { name: 'Zahlungen suchen' }).fill('Alte Zahlung aus 2018');
   await expect(page.getByText('Alte Zahlung aus 2018')).toBeVisible();
-  await page.unroute('**/expenses*search=Alte%20Zahlung%20aus%202018');
+  await page.unroute(archivedSearch);
   await searchBox.press('Escape');
   await expect(searchToggle).toBeFocused();
   await expect(searchToggle).toHaveAttribute('aria-expanded', 'false');
@@ -807,7 +818,9 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
       ),
     ).toBe(true);
   };
+  await openGroupBalance.click();
   await expectBalanceAmount();
+  await groupBalanceDialog.getByRole('button', { name: 'Dialog schließen' }).click();
   await page.setViewportSize({ width: 1280, height: 900 });
   await expectBalanceAmount();
   await page.getByRole('button', { name: 'Hellmodus aktivieren' }).click();
@@ -829,7 +842,9 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   }
   await page.getByRole('button', { name: 'Dunkelmodus aktivieren' }).click();
   await page.setViewportSize({ width: 390, height: 844 });
+  await openGroupBalance.click();
   await memberBalanceRow.click();
+  await expect(groupBalanceDialog).toBeHidden();
   const memberBalanceDialog = page.getByRole('dialog', { name: otherMemberName! });
   await expect(memberBalanceDialog).toBeVisible();
   await expect(memberBalanceDialog).toContainText(`${otherMemberName} schuldet ${adminLogin}`);
@@ -851,6 +866,8 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   expect(await visibleTextBelow(page, 14)).toEqual([]);
   await page.setViewportSize({ width: 390, height: 844 });
   await memberBalanceDialog.getByRole('button', { name: 'Bilanzdetails schließen' }).click();
+  await expect(groupBalanceDialog).toBeVisible();
+  await groupBalanceDialog.getByRole('button', { name: 'Dialog schließen' }).click();
   const usdRowPersonal = page
     .locator('.expense-month-group > ul > li')
     .filter({ hasText: 'USD Restaurant' });
@@ -985,16 +1002,58 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
     .filter({ hasText: 'Gleiche Aufteilung' });
   await openPaymentEditor(page, equalRow);
   await expectCompactTransactionControls(page.getByRole('dialog'));
+  const otherContext = await page.context().browser()!.newContext({ locale: 'de-DE' });
+  try {
+    const otherPage = await otherContext.newPage();
+    otherPage.setDefaultTimeout(10_000);
+    await otherPage.goto(loginUrl!);
+    await otherPage.locator('#user_login').fill(memberEmail);
+    await otherPage.locator('#user_pass').fill(process.env.WP_TEST_MEMBER_PASSWORD ?? password);
+    await otherPage.locator('#wp-submit').click();
+    await expect(otherPage).toHaveURL(/splitpro_app=1|\/splitpro\/?$/);
+    await otherPage.locator('.group-option').filter({ hasText: groupName }).click();
+    await otherPage
+      .locator('.expense-row-trigger')
+      .filter({ hasText: 'Gleiche Aufteilung' })
+      .click();
+    const otherEditor = otherPage.getByRole('button', { name: 'Zahlung bearbeiten' });
+    await otherEditor.click();
+    await expect(otherPage.getByRole('dialog')).toContainText(
+      'Diese Ausgabe wird bereits bearbeitet.',
+    );
+    await expect(otherPage.getByRole('dialog', { name: 'Zahlung bearbeiten' })).toHaveCount(0);
+
+    const released = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/edit-lock') && response.request().method() === 'DELETE',
+    );
+    await page.getByRole('button', { name: 'Dialog schließen' }).click();
+    expect((await released).ok()).toBe(true);
+    await otherEditor.click();
+    await expect(otherPage.getByRole('dialog', { name: 'Zahlung bearbeiten' })).toBeVisible();
+    const releasedByOther = otherPage.waitForResponse(
+      (response) =>
+        response.url().endsWith('/edit-lock') && response.request().method() === 'DELETE',
+    );
+    await otherPage.getByRole('button', { name: 'Dialog schließen' }).click();
+    expect((await releasedByOther).ok()).toBe(true);
+  } finally {
+    await otherContext.close();
+  }
+  await openPaymentEditor(page, equalRow);
   await page.getByLabel('Betrag', { exact: true }).fill('8,01');
   await page.getByRole('button', { name: 'Änderungen speichern' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(equalRow).toContainText('8,01 €');
   await page.getByRole('button', { name: 'Änderungen', exact: true }).click();
+  await expect(equalRow).toHaveCount(0);
   const amountOnlyLog = page.locator('.audit-log-list > li').filter({
     has: page.getByText('Zahlung bearbeitet: Gleiche Aufteilung', { exact: true }),
   });
   await expect(amountOnlyLog.locator('small')).toHaveText(['Betrag: 8,00 € → 8,01 €']);
   await page.getByRole('button', { name: 'Buchungen', exact: true }).click();
+  await expect(amountOnlyLog).toHaveCount(0);
+  await expect(equalRow).toBeVisible();
 
   await openPaymentEditor(page, equalRow);
   await page.getByRole('button', { name: 'Bezahler ändern' }).click();
@@ -1160,7 +1219,8 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await page.getByRole('button', { name: 'Einstellungen' }).click();
   await expect(removeHistoricalMember).toHaveCount(0);
   await page.getByRole('button', { name: 'Zurück zur Gruppe' }).click();
-  await expect(page.locator('#group-balances').getByText(/\d+ Überweisungen?$/)).toHaveCount(0);
+  await openGroupBalance.click();
+  await expect(groupBalanceDialog.getByText(/\d+ Überweisungen?$/)).toHaveCount(0);
   await page.locator('.group-balance-row').filter({ hasText: otherMemberName! }).click();
   await page
     .getByRole('dialog', { name: otherMemberName! })
@@ -1187,7 +1247,10 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await expect(page.getByRole('dialog', { name: 'Zahlung erfassen' })).toContainText('umgerechnet');
   await settlementComment.fill('Bar bezahlt');
   await page.getByRole('button', { name: 'Ausgleich speichern' }).click();
-  await expect(page.getByText('Alles ausgeglichen.')).toBeVisible();
+  await openGroupBalance.click();
+  await expect(groupBalanceDialog.getByText('Alles ausgeglichen.')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(groupBalanceDialog).toBeHidden();
   const settlementRow = page
     .locator('.expense-month-group > ul > li')
     .filter({ hasText: 'Ausgleich:' });
@@ -1445,7 +1508,7 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
   await page.getByRole('button', { name: /Ausgeglichene anzeigen/ }).click();
   await page.locator('.group-option').filter({ hasText: groupName }).click();
   await expect(page.getByText('Zahlung ohne mich')).toBeVisible();
-  await page.getByRole('button', { name: 'Meine' }).click();
+  await page.getByRole('button', { name: 'Meine', exact: true }).click();
   await expect(page.getByText('Zahlung ohne mich')).toHaveCount(0);
   await expect(page.getByText('Mobiles Abendessen')).toBeVisible();
   await page.getByRole('button', { name: 'Alle', exact: true }).click();
@@ -1625,7 +1688,22 @@ test('WordPress sign-in, group creation, membership, and expense work on narrow 
     await mappingPage.getByLabel('WordPress-Benutzername oder E-Mail').fill(memberEmail);
     await mappingPage.getByRole('checkbox', { name: /Das Konto übernimmt/ }).check();
     await mappingPage.getByRole('button', { name: 'Konto zuordnen' }).click();
-    await expect(mappingPage.getByText('Mitglied dem WordPress-Konto zugeordnet.')).toBeVisible();
+    const assignmentNotice = mappingPage.locator('.notice-success').filter({
+      hasText: 'Mitglied dem WordPress-Konto zugeordnet.',
+    });
+    await expect(assignmentNotice).toBeVisible();
+    const assignedAccount = assignmentNotice.getByRole('link');
+    await expect(assignedAccount).toHaveAttribute(
+      'href',
+      `#splitpro-member-${memberMappingUserId}`,
+    );
+    const assignedMemberRow = mappingPage.locator(`#splitpro-member-${memberMappingUserId}`);
+    await expect(assignedMemberRow.getByRole('link')).toBeVisible();
+    await expect(assignedMemberRow).not.toContainText('Kein WordPress-Konto');
+    await expect(importedRow).toHaveCount(0);
+    await mappingPage.reload();
+    await expect(assignedMemberRow.getByRole('link')).toBeVisible();
+    await expect(importedRow).toHaveCount(0);
   } finally {
     await mappingPage.close();
   }
@@ -1966,17 +2044,21 @@ test('group debt transfer preserves every combined personal balance', async ({ p
     await importedTitleRow.click();
     await expect(page.getByRole('dialog', { name: 'Ausgabe', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Details schließen' }).click();
-    await expect(
-      page.getByRole('button', { name: `Umschulden in Gruppe: ${targetName}` }),
-    ).toBeVisible();
-    await page.getByRole('button', { name: `Umschulden in Gruppe: ${targetName}` }).click();
+    const balanceTrigger = page.getByRole('button', { name: /Bilanz ansehen/ });
+    const balanceDialog = page.getByRole('dialog', { name: 'Gruppenbilanz', exact: true });
+    await balanceTrigger.click();
+    await balanceDialog
+      .getByRole('button', { name: `Umschulden in Gruppe: ${targetName}` })
+      .click();
     const confirmation = page.getByRole('dialog', { name: 'Umschuldung bestätigen' });
     await expect(confirmation).toContainText('persönlichen Gesamtbilanzen bleiben unverändert');
     await page.getByRole('button', { name: 'Umschuldung durchführen' }).click();
     await expect(
       page.getByText(new RegExp(`Umschuldung nach „${targetName}“ gespeichert`)),
     ).toBeVisible();
-    await expect(page.locator('#group-balances')).toContainText('Alles ausgeglichen.');
+    await balanceTrigger.click();
+    await expect(balanceDialog).toContainText('Alles ausgeglichen.');
+    await balanceDialog.getByRole('button', { name: 'Dialog schließen' }).click();
     await page
       .locator('.expense-row-trigger')
       .filter({ hasText: `Umschuldung: ${sourceName}` })

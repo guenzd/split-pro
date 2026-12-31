@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SplitPro
  * Description: WordPress port of SplitPro expense sharing.
- * Version: 0.55.7
+ * Version: 0.57.0
  * Requires PHP: 8.3
  * License: MIT
  */
@@ -11,7 +11,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-const SPLITPRO_SCHEMA_VERSION = '0.16.0';
+const SPLITPRO_SCHEMA_VERSION = '0.18.0';
 
 register_activation_hook(__FILE__, 'splitpro_activate_plugin');
 register_deactivation_hook(__FILE__, 'splitpro_deactivate_plugin');
@@ -166,9 +166,15 @@ function splitpro_render_admin_members_page(): void
     global $wpdb;
     $members = $wpdb->prefix . 'splitpro_group_members';
     $imported = $wpdb->prefix . 'splitpro_imported_people';
+    // A mapped historical participant may have no active group memberships.
+    $savedMap = get_option('splitpro_splitwise_user_map_v1', []);
+    $mappedIds = array_values(array_unique(array_filter(array_map('absint', (array) $savedMap))));
+    $mappedAccounts = $mappedIds
+        ? " UNION SELECT ID FROM {$wpdb->users} WHERE ID IN (" . implode(',', $mappedIds) . ')'
+        : '';
     $rows = $wpdb->get_results(
         "SELECT people.id, u.ID AS account_id, u.display_name, u.user_login, i.id AS imported_id, i.source_system AS imported_source, i.display_name AS imported_name " .
-        "FROM (SELECT user_id AS id FROM {$members} UNION SELECT id FROM {$imported}) people " .
+        "FROM (SELECT user_id AS id FROM {$members} UNION SELECT id FROM {$imported}{$mappedAccounts}) people " .
         "LEFT JOIN {$wpdb->users} u ON u.ID = people.id " .
         "LEFT JOIN {$imported} i ON i.id = people.id",
         ARRAY_A
@@ -186,6 +192,8 @@ function splitpro_render_admin_members_page(): void
     usort($rows, static fn (array $left, array $right): int => strnatcasecmp($left['name'], $right['name']));
     $selectedId = absint($_GET['assign_member'] ?? 0);
     $status = sanitize_key(wp_unslash($_GET['assignment'] ?? ''));
+    $assignedAccountId = 'saved' === $status ? absint($_GET['assigned_account'] ?? 0) : 0;
+    $assignedAccount = $assignedAccountId ? get_userdata($assignedAccountId) : false;
     $selected = null;
     foreach ($rows as $row) {
         if ((int) $row['imported_id'] === $selectedId && 'splitwise' === $row['imported_source'] && $selectedId > 0) {
@@ -198,7 +206,11 @@ function splitpro_render_admin_members_page(): void
     <div class="wrap">
         <h1><?php esc_html_e('SplitPro-Mitglieder', 'splitpro'); ?></h1>
         <?php if ('saved' === $status) : ?>
-            <div class="notice notice-success"><p><?php esc_html_e('Mitglied dem WordPress-Konto zugeordnet.', 'splitpro'); ?></p></div>
+            <div class="notice notice-success"><p><?php esc_html_e('Mitglied dem WordPress-Konto zugeordnet.', 'splitpro'); ?>
+                <?php if ($assignedAccount) : ?>
+                    <a href="#splitpro-member-<?php echo esc_attr((string) $assignedAccountId); ?>"><?php echo esc_html($assignedAccount->user_login); ?></a>
+                <?php endif; ?>
+            </p></div>
         <?php elseif ('account' === $status) : ?>
             <div class="notice notice-error"><p><?php esc_html_e('Das WordPress-Konto wurde auf dieser Website nicht gefunden.', 'splitpro'); ?></p></div>
         <?php elseif ('failed' === $status) : ?>
@@ -233,7 +245,7 @@ function splitpro_render_admin_members_page(): void
                     <tr><td colspan="2"><?php esc_html_e('Keine Mitglieder vorhanden.', 'splitpro'); ?></td></tr>
                 <?php endif; ?>
                 <?php foreach ($rows as $row) : ?>
-                    <tr>
+                    <tr id="splitpro-member-<?php echo esc_attr((string) $row['id']); ?>">
                         <th scope="row"><?php echo esc_html($row['name']); ?></th>
                         <td>
                             <?php $accountUrl = $row['account_id'] ? get_edit_user_link((int) $row['account_id']) : ''; ?>
@@ -278,6 +290,7 @@ function splitpro_handle_assign_member(): void
     wp_safe_redirect(add_query_arg([
         'page' => 'splitpro-members',
         'assignment' => $status,
+        'assigned_account' => 'saved' === $status ? $user->ID : null,
         'assign_member' => 'saved' === $status ? null : $importedId,
     ], admin_url('admin.php')));
     exit;
@@ -390,6 +403,7 @@ function splitpro_enqueue_app_assets(): array
         'appUrl' => splitpro_app_url(),
         'accountUrl' => get_edit_profile_url(get_current_user_id()),
         'canImport' => current_user_can('manage_options'),
+        'canInviteNewMembers' => current_user_can('create_users'),
         'currentUserId' => get_current_user_id(),
     ];
     wp_add_inline_script($handle, 'window.splitproConfig = ' . wp_json_encode($config) . ';', 'before');
@@ -580,6 +594,41 @@ function splitpro_install_schema(): void
         }
     }
 
+    if (version_compare($previous, '0.17.0', '<')) {
+        $expenses = "{$wpdb->prefix}splitpro_expenses";
+        foreach ([
+            'edit_lock_token' => 'CHAR(36) NULL',
+            'edit_lock_user_id' => 'BIGINT UNSIGNED NULL',
+            'edit_lock_until' => 'BIGINT UNSIGNED NULL',
+        ] as $column => $definition) {
+            if (!$wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM {$expenses} LIKE %s", $column))) {
+                splitpro_apply_schema_query("ALTER TABLE {$expenses} ADD COLUMN {$column} {$definition}");
+            }
+        }
+    }
+
+    if (version_compare($previous, '0.18.0', '<')) {
+        $expenses = "{$wpdb->prefix}splitpro_expenses";
+        if (!$wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM {$expenses} LIKE %s", 'repeat_anchor_day'))) {
+            splitpro_apply_schema_query("ALTER TABLE {$expenses} ADD COLUMN repeat_anchor_day SMALLINT NULL");
+        }
+        if (!$wpdb->get_var("SHOW INDEX FROM {$expenses} WHERE Key_name = 'activity_date'")) {
+            splitpro_apply_schema_query("ALTER TABLE {$expenses} ADD KEY activity_date (deleted_at, created_at, id)");
+        }
+        $groups = "{$wpdb->prefix}splitpro_groups";
+        $defaults = "{$wpdb->prefix}splitpro_group_default_splits";
+        splitpro_apply_schema_query("UPDATE {$groups} SET default_currency = 'EUR'
+            WHERE BINARY TRIM(name) <> 'Ausgabe ohne Gruppe'
+            AND (default_currency IS NULL OR TRIM(default_currency) = '')");
+        splitpro_apply_schema_query("UPDATE {$groups} SET default_currency = NULL, archived_at = NULL
+            WHERE BINARY TRIM(name) = 'Ausgabe ohne Gruppe'");
+        splitpro_apply_schema_query("DELETE d FROM {$defaults} d JOIN {$groups} g ON g.id = d.group_id
+            WHERE BINARY TRIM(g.name) = 'Ausgabe ohne Gruppe'");
+        if (!splitpro_backfill_deleted_identities()) {
+            wp_die(esc_html__('SplitPro database upgrade failed.', 'splitpro'));
+        }
+    }
+
     update_option('splitpro_schema_version', SPLITPRO_SCHEMA_VERSION, false);
 }
 
@@ -612,6 +661,7 @@ function splitpro_drop_schema_foreign_keys(): void
 
 require_once __DIR__ . '/i18n.php';
 require_once __DIR__ . '/rest-api.php';
+require_once __DIR__ . '/expense-lock.php';
 require_once __DIR__ . '/import.php';
 require_once __DIR__ . '/recurrence.php';
 require_once __DIR__ . '/attachments.php';

@@ -100,6 +100,25 @@ try {
         throw new RuntimeException('Could not create privacy test comment.');
     }
 
+    $template = [
+        'paid_by' => $ownerId,
+        'participants' => [
+            ['user_id' => $ownerId, 'amount' => '700'],
+            ['user_id' => $memberId, 'amount' => '-700'],
+        ],
+        'payers' => [['user_id' => $ownerId, 'amount' => '1000']],
+    ];
+    if (false === $wpdb->update($expenses, [
+        'repeat_interval' => 'MONTHLY',
+        'next_repeat' => '2025-02-01 00:00:00',
+        'recurrence_template' => wp_json_encode($template),
+    ], ['id' => $expenseId]) || !splitpro_audit_record(
+        $groupId, $expenseId, 'member_added', 'Mitglied hinzugefügt: Private Test Name',
+        ['user_id' => $ownerId, 'member_name' => 'Private Test Name'], null, $ownerId
+    )) {
+        throw new RuntimeException('Could not create privacy test audit or recurrence.');
+    }
+
     wp_delete_user($ownerId);
     $personId = (int) $wpdb->get_var($wpdb->prepare(
         "SELECT id FROM {$wpdb->prefix}splitpro_imported_people WHERE source_system = %s AND source_id = %s",
@@ -107,7 +126,7 @@ try {
         (string) $ownerId
     ));
     $groupCreator = (int) $wpdb->get_var($wpdb->prepare("SELECT created_by FROM {$groups} WHERE id = %d", $groupId));
-    $expense = $wpdb->get_row($wpdb->prepare("SELECT paid_by, added_by FROM {$expenses} WHERE id = %s", $expenseId), ARRAY_A);
+    $expense = $wpdb->get_row($wpdb->prepare("SELECT paid_by, added_by, recurrence_template FROM {$expenses} WHERE id = %s", $expenseId), ARRAY_A);
     $participant = (int) $wpdb->get_var($wpdb->prepare(
         "SELECT COUNT(*) FROM {$participants} WHERE expense_id = %s AND user_id = %d",
         $expenseId,
@@ -132,9 +151,23 @@ try {
     ) {
         throw new RuntimeException('WordPress account deletion did not anonymize and preserve the complete shared history.');
     }
+    $anonymizedTemplate = json_decode($expense['recurrence_template'], true);
+    $audit = $wpdb->get_row($wpdb->prepare(
+        "SELECT actor_user_id, actor_name, summary, details FROM {$wpdb->prefix}splitpro_audit_log WHERE expense_id = %s",
+        $expenseId
+    ), ARRAY_A);
+    if ($personId !== $anonymizedTemplate['paid_by'] ||
+        $personId !== $anonymizedTemplate['participants'][0]['user_id'] ||
+        $personId !== $anonymizedTemplate['payers'][0]['user_id'] ||
+        null !== $audit['actor_user_id'] || 'Deleted member' !== $audit['actor_name'] ||
+        str_contains($audit['summary'] . $audit['details'], 'Private Test Name') ||
+        0 !== splitpro_process_due_recurring_expenses('2025-02-01 00:00:00', $groupId)) {
+        throw new RuntimeException('Account deletion left personal metadata or allowed its series to run.');
+    }
     echo "PASS: deleting a WordPress account anonymizes all SplitPro references and keeps group, expense, split, and comment history.\n";
 } finally {
     if ($groupId > 0) {
+        $wpdb->delete($wpdb->prefix . 'splitpro_audit_log', ['group_id' => $groupId], ['%d']);
         $wpdb->delete($groups, ['id' => $groupId], ['%d']);
     }
     if (get_user_by('id', $ownerId)) {

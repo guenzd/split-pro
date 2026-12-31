@@ -57,6 +57,12 @@ function splitpro_full_backup_snapshot(): array|WP_Error
                 ['status' => 500]
             );
         }
+        if ('expenses' === $suffix) {
+            foreach ($rows as &$row) {
+                unset($row['edit_lock_token'], $row['edit_lock_user_id'], $row['edit_lock_until']);
+            }
+            unset($row);
+        }
         if ('expense_attachments' === $suffix) {
             foreach ($rows as &$row) {
                 $row['file_data_base64'] = base64_encode((string) $row['file_data']);

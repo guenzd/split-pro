@@ -48,11 +48,19 @@ function splitpro_list_group_attachments(WP_REST_Request $request): array|WP_Err
     global $wpdb;
     $table = $wpdb->prefix . 'splitpro_expense_attachments';
     $expenses = $wpdb->prefix . 'splitpro_expenses';
+    $expenseId = (string) $request['expense_id'];
+    $where = 'WHERE e.group_id = %d AND e.deleted_at IS NULL';
+    $params = [(int) $request['id']];
+    if ('' !== $expenseId) {
+        $where .= ' AND e.id = %s';
+        $params[] = $expenseId;
+    }
+    $params[] = absint($request->get_param('offset'));
     $rows = $wpdb->get_results($wpdb->prepare(
         "SELECT a.id, a.expense_id, a.original_name, a.mime_type, a.file_size, a.created_at " .
         "FROM {$table} a INNER JOIN {$expenses} e ON e.id = a.expense_id " .
-        'WHERE e.group_id = %d AND e.deleted_at IS NULL ORDER BY a.created_at DESC, a.id DESC',
-        (int) $request['id']
+        "{$where} ORDER BY a.created_at DESC, a.id DESC LIMIT 30 OFFSET %d",
+        $params
     ), ARRAY_A);
     if (!is_array($rows)) {
         return new WP_Error('splitpro_attachment_list_failed', __('Could not list payment attachments.', 'splitpro'), ['status' => 500]);

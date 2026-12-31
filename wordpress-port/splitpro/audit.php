@@ -113,17 +113,17 @@ function splitpro_list_global_activity(WP_REST_Request $request): array|WP_Error
         );
     } else {
         $table = $wpdb->prefix . 'splitpro_expenses';
-        // All legs of a transfer have the same timestamp and share one operation ID.
+        // Find one visible representative per transfer before loading its legs.
         $query = $wpdb->prepare(
-            "SELECT CASE WHEN e.source_system = 'balance_transfer' THEN LEFT(e.source_id, 36) ELSE e.id END AS activity_id, " .
-            "e.created_at, MIN(e.expense_date) AS expense_date, MAX(e.name) AS name, MAX(e.amount) AS amount, " .
-            "MAX(e.currency) AS currency, MAX(e.split_type) AS split_type, MAX(CASE WHEN e.source_system = 'balance_transfer' THEN 1 ELSE 0 END) AS is_transfer, " .
-            "MAX(EXISTS (SELECT 1 FROM {$wpdb->prefix}splitpro_expense_attachments r WHERE r.expense_id = e.id)) AS has_receipt, " .
-            "GROUP_CONCAT(DISTINCT e.group_id ORDER BY e.group_id) AS group_ids, " .
-            "MIN(CASE WHEN e.source_system = 'balance_transfer' AND SUBSTRING(e.source_id, 38, 1) = '0' THEN e.group_id END) AS source_group_id " .
+            "SELECT e.id AS activity_id, e.group_id, e.created_at, e.expense_date, e.name, e.amount, e.currency, e.split_type, " .
+            "CASE WHEN e.source_system = 'balance_transfer' THEN LEFT(e.source_id, 36) END AS transfer_id, " .
+            "EXISTS (SELECT 1 FROM {$wpdb->prefix}splitpro_expense_attachments r WHERE r.expense_id = e.id) AS has_receipt " .
             "FROM {$table} e INNER JOIN {$members} m ON m.group_id = e.group_id AND m.user_id = %d " .
-            "WHERE e.deleted_at IS NULL GROUP BY e.created_at, activity_id " .
-            "ORDER BY e.created_at DESC, activity_id DESC LIMIT %d OFFSET %d",
+            "WHERE e.deleted_at IS NULL AND (COALESCE(e.source_system, '') <> 'balance_transfer' OR NOT EXISTS (" .
+            "SELECT 1 FROM {$table} peer INNER JOIN {$members} pm ON pm.group_id = peer.group_id AND pm.user_id = m.user_id " .
+            "WHERE peer.deleted_at IS NULL AND peer.source_system = 'balance_transfer' " .
+            "AND peer.source_id >= CONCAT(LEFT(e.source_id, 36), ':0:') AND peer.source_id < e.source_id)) " .
+            "ORDER BY e.created_at DESC, e.id DESC LIMIT %d OFFSET %d",
             $personId,
             $pageSize + 1,
             $offset
@@ -133,18 +133,42 @@ function splitpro_list_global_activity(WP_REST_Request $request): array|WP_Error
     if (!is_array($rows)) {
         return new WP_Error('splitpro_global_activity_failed', __('Could not load activity.', 'splitpro'), ['status' => 500]);
     }
-    $items = array_map(static function (array $row) use ($isLog): array {
+    $page = array_slice($rows, 0, $pageSize);
+    $transferGroups = [];
+    if (!$isLog) {
+        $transfers = array_filter(array_column($page, 'transfer_id'));
+        if ($transfers) {
+            $ranges = implode(' OR ', array_fill(0, count($transfers), '(e.source_id >= %s AND e.source_id < %s)'));
+            $params = [$personId];
+            foreach ($transfers as $transfer) {
+                $params[] = $transfer . ':0:';
+                $params[] = $transfer . ':2:';
+            }
+            $legs = $wpdb->get_results($wpdb->prepare(
+                "SELECT LEFT(e.source_id, 36) AS transfer_id, e.group_id, SUBSTRING(e.source_id, 38, 1) AS leg, " .
+                "MAX(EXISTS (SELECT 1 FROM {$wpdb->prefix}splitpro_expense_attachments r WHERE r.expense_id = e.id)) AS has_receipt " .
+                "FROM {$table} e INNER JOIN {$members} m ON m.group_id = e.group_id AND m.user_id = %d " .
+                "WHERE e.deleted_at IS NULL AND e.source_system = 'balance_transfer' AND ({$ranges}) " .
+                "GROUP BY transfer_id, e.group_id, leg ORDER BY leg, e.group_id",
+                $params
+            ), ARRAY_A);
+            if (!is_array($legs)) {
+                return new WP_Error('splitpro_global_activity_failed', __('Could not load activity.', 'splitpro'), ['status' => 500]);
+            }
+            foreach ($legs as $leg) {
+                $transferGroups[$leg['transfer_id']][] = $leg;
+            }
+        }
+    }
+    $items = array_map(static function (array $row) use ($isLog, $transferGroups): array {
         if ($isLog) {
             return splitpro_audit_event($row) + ['group_id' => (int) $row['group_id']];
         }
-        $groupIds = array_map('intval', explode(',', (string) $row['group_ids']));
-        if (null !== $row['source_group_id']) {
-            $sourceId = (int) $row['source_group_id'];
-            $groupIds = [$sourceId, ...array_values(array_diff($groupIds, [$sourceId]))];
-        }
-        $isTransfer = (bool) $row['is_transfer'];
+        $isTransfer = null !== $row['transfer_id'];
+        $legs = $isTransfer ? ($transferGroups[$row['transfer_id']] ?? []) : [];
+        $groupIds = $legs ? array_values(array_unique(array_map('intval', array_column($legs, 'group_id')))) : [(int) $row['group_id']];
         return [
-            'id' => (string) $row['activity_id'],
+            'id' => (string) ($row['transfer_id'] ?? $row['activity_id']),
             'group_ids' => $groupIds,
             'created_at' => (string) $row['created_at'],
             'expense_date' => (string) $row['expense_date'],
@@ -152,9 +176,9 @@ function splitpro_list_global_activity(WP_REST_Request $request): array|WP_Error
             'amount' => $isTransfer ? null : (string) $row['amount'],
             'currency' => (string) $row['currency'],
             'is_transfer' => $isTransfer,
-            'has_receipt' => (bool) $row['has_receipt'],
+            'has_receipt' => (bool) $row['has_receipt'] || in_array('1', array_map('strval', array_column($legs, 'has_receipt')), true),
             'split_type' => (string) $row['split_type'],
         ];
-    }, array_slice($rows, 0, $pageSize));
+    }, $page);
     return ['items' => $items, 'next_offset' => count($rows) > $pageSize ? $offset + $pageSize : null];
 }

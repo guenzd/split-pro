@@ -788,6 +788,8 @@ textarea:focus-visible {
   display: none;
 }
 .own-balance-card {
+  width: 100%;
+  text-align: start;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -3054,6 +3056,9 @@ select:focus,
   .two-column {
     grid-template-columns: minmax(0, 1fr);
     gap: 11px;
+  }
+  #group-balances {
+    display: none;
   }
   .panel,
   .member-panel {

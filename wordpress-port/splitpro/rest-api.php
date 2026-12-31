@@ -96,6 +96,11 @@ function splitpro_register_rest_routes(): void
             ],
         ],
     ]);
+    register_rest_route('splitpro/v1', '/groups/(?P<id>\d+)/expenses/(?P<expense_id>[a-fA-F0-9-]{36})/edit-lock', [
+        'methods' => 'POST, DELETE',
+        'callback' => 'splitpro_change_expense_lock',
+        'permission_callback' => 'splitpro_require_expense_writer',
+    ]);
     register_rest_route('splitpro/v1', '/groups/(?P<id>\d+)/expenses/convert-to-eur', [
         'methods' => WP_REST_Server::CREATABLE,
         'callback' => 'splitpro_convert_group_expenses_to_eur',
@@ -120,6 +125,11 @@ function splitpro_register_rest_routes(): void
     ]);
     register_rest_route('splitpro/v1', '/groups/(?P<id>\d+)/expenses/(?P<expense_id>[a-fA-F0-9-]{36})/attachments', [
         [
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => 'splitpro_list_group_attachments',
+            'permission_callback' => 'splitpro_require_group_member',
+        ],
+        [
             'methods' => WP_REST_Server::CREATABLE,
             'callback' => 'splitpro_upload_expense_attachment',
             'permission_callback' => 'splitpro_require_expense_attachment_writer',
@@ -140,6 +150,11 @@ function splitpro_register_rest_routes(): void
         ],
     ]);
     register_rest_route('splitpro/v1', '/groups/(?P<id>\d+)/expenses/(?P<expense_id>[a-fA-F0-9-]{36})/comments', [
+        [
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => 'splitpro_list_group_comments',
+            'permission_callback' => 'splitpro_require_group_comment_reader',
+        ],
         [
             'methods' => WP_REST_Server::CREATABLE,
             'callback' => 'splitpro_create_expense_comment',
@@ -436,6 +451,9 @@ function splitpro_add_group_member(WP_REST_Request $request): array|WP_Error
     global $wpdb;
     $members = $wpdb->prefix . 'splitpro_group_members';
     $knownId = (int) $request->get_param('known_user_id');
+    if (($knownId < 1 || $request->get_param('create_account')) && !current_user_can('create_users')) {
+        return new WP_Error('splitpro_member_invite_forbidden', __('Du darfst nur bekannte Mitglieder hinzufügen.', 'splitpro'), ['status' => 403]);
+    }
     $createdAccount = false;
     if ($knownId > 0) {
         $actor = splitpro_current_person_id();
@@ -491,6 +509,9 @@ function splitpro_add_group_member(WP_REST_Request $request): array|WP_Error
                 splitpro_delete_created_group_member_user((int) $wpUserId);
                 return new WP_Error('splitpro_user_create_failed', __('Could not read the new WordPress account.', 'splitpro'), ['status' => 500]);
             }
+        }
+        if (!is_user_member_of_blog($wpUser->ID)) {
+            return new WP_Error('splitpro_user_not_found', __('WordPress user not found.', 'splitpro'), ['status' => 404]);
         }
         $personId = splitpro_person_id_for_wordpress_user($wpUser);
         if (is_wp_error($personId)) {
@@ -578,21 +599,37 @@ function splitpro_list_group_members(WP_REST_Request $request): array|WP_Error
     if (!$group || !is_array($rows)) {
         return new WP_Error('splitpro_members_load_failed', __('Group members could not be loaded.', 'splitpro'), ['status' => 500]);
     }
+    $expenses = $wpdb->prefix . 'splitpro_expenses';
+    $participants = $wpdb->prefix . 'splitpro_expense_participants';
+    $groupId = (int) $request['id'];
+    $openMemberIds = $wpdb->get_col($wpdb->prepare(
+        "SELECT user_id FROM (
+            SELECT p.user_id, e.currency, p.amount FROM {$expenses} e
+            JOIN {$participants} p ON p.expense_id = e.id
+            WHERE e.group_id = %d AND e.deleted_at IS NULL AND p.user_id <> e.paid_by
+            UNION ALL
+            SELECT e.paid_by, e.currency, -p.amount FROM {$expenses} e
+            JOIN {$participants} p ON p.expense_id = e.id
+            WHERE e.group_id = %d AND e.deleted_at IS NULL AND p.user_id <> e.paid_by
+        ) directed GROUP BY user_id, currency HAVING SUM(amount) <> 0",
+        $groupId,
+        $groupId
+    ));
+    if ($wpdb->last_error) {
+        return new WP_Error('splitpro_member_balance_check_failed', __('Could not check member balances.', 'splitpro'), ['status' => 500]);
+    }
+    $openMembers = array_fill_keys($openMemberIds, true);
     update_meta_cache('user', array_filter(array_column($rows, 'wordpress_user_id')));
     $result = [];
     foreach ($rows as $row) {
         $memberId = (int) $row['id'];
-        $openBalances = splitpro_get_nonzero_member_balances((int) $request['id'], $memberId);
-        if (is_wp_error($openBalances)) {
-            return $openBalances;
-        }
         $result[] = [
             'id' => $memberId,
             'display_name' => $row['wordpress_user_id'] ? splitpro_wordpress_name($memberId, $row['display_name']) : $row['display_name'],
             'avatar_url' => $row['wordpress_user_id'] ? get_avatar_url($memberId, ['size' => 80]) : null,
             'can_remove' => null === $group['archived_at']
                 && (int) $group['created_by'] !== $memberId
-                && !$openBalances,
+                && !isset($openMembers[$memberId]),
         ];
     }
     usort($result, static fn (array $a, array $b): int => strnatcasecmp($a['display_name'], $b['display_name']) ?: ($a['id'] <=> $b['id']));
@@ -728,15 +765,6 @@ function splitpro_list_groups(): array|WP_Error
         "LEFT JOIN {$defaultSplits} d ON d.group_id = g.id WHERE m.user_id = %d ORDER BY g.id",
         $personId
     ), ARRAY_A);
-    foreach (is_array($rows) ? $rows : [] as $row) {
-        if (splitpro_is_fallback_group_name((string) $row['name'])) {
-            $groupId = (int) $row['id'];
-            $wpdb->update($groups, ['default_currency' => null, 'archived_at' => null], ['id' => $groupId]);
-            $wpdb->delete($defaultSplits, ['group_id' => $groupId], ['%d']);
-        } elseif (!is_string($row['default_currency']) || '' === trim($row['default_currency'])) {
-            $wpdb->update($groups, ['default_currency' => 'EUR'], ['id' => (int) $row['id']]);
-        }
-    }
     $lastExpenseGroupId = (int) get_user_meta(get_current_user_id(), 'splitpro_last_expense_group_id', true);
     return array_map(static function (array $row) use ($personId, $lastExpenseGroupId): array {
         $isFallback = splitpro_is_fallback_group_name((string) $row['name']);
@@ -1146,13 +1174,9 @@ function splitpro_list_group_expenses(WP_REST_Request $request): array|WP_Error
             $where = "WHERE e.group_id = %d AND e.deleted_at IS NULL AND (e.name LIKE %s OR " .
                 "(LOWER(TRIM(e.name)) = 'payment' AND (" . implode(' OR ', $genericMatches) . ")))";
         }
-    } else {
-        $where .= ' ORDER BY e.expense_date DESC, e.id DESC LIMIT 100 OFFSET %d';
-        $queryArgs[] = max(0, absint($request->get_param('offset')));
     }
-    if ('' !== $search) {
-        $where .= ' ORDER BY e.expense_date DESC, e.id DESC';
-    }
+    $where .= ' ORDER BY e.expense_date DESC, e.id DESC LIMIT 100 OFFSET %d';
+    $queryArgs[] = absint($request->get_param('offset'));
     $rows = $wpdb->get_results($wpdb->prepare(
         "SELECT e.id, e.name, e.category, e.split_type, e.group_id, e.paid_by, e.amount, e.currency, e.original_amount, e.original_currency, e.exchange_rate, e.exchange_rate_date, e.expense_date, e.repeat_interval, e.next_repeat, e.recurring_id, " .
         "EXISTS (SELECT 1 FROM {$wpdb->prefix}splitpro_expense_attachments a WHERE a.expense_id = e.id) AS has_receipt, " .
@@ -1407,7 +1431,7 @@ function splitpro_update_recurring_series(WP_REST_Request $request): array|WP_Er
     }
     $group = $wpdb->get_row($wpdb->prepare("SELECT archived_at FROM {$groups} WHERE id = %d FOR UPDATE", $groupId), ARRAY_A);
     $root = $wpdb->get_row($wpdb->prepare(
-        "SELECT * FROM {$expenses} WHERE id = %s AND group_id = %d AND deleted_at IS NULL FOR UPDATE",
+        "SELECT *, edit_lock_until > UNIX_TIMESTAMP() AS edit_lock_active FROM {$expenses} WHERE id = %s AND group_id = %d AND deleted_at IS NULL FOR UPDATE",
         $expenseId,
         $groupId
     ), ARRAY_A);
@@ -1415,11 +1439,17 @@ function splitpro_update_recurring_series(WP_REST_Request $request): array|WP_Er
         $wpdb->query('ROLLBACK');
         return new WP_Error('splitpro_recurring_series_not_found', __('Only an active series can be edited in an active group.', 'splitpro'), ['status' => 409]);
     }
+    $editLock = splitpro_check_expense_lock($root, $request);
+    if (is_wp_error($editLock)) {
+        $wpdb->query('ROLLBACK');
+        return $editLock;
+    }
     if ('' === $interval) {
         $updated = $wpdb->update($expenses, [
             'repeat_interval' => null,
             'next_repeat' => null,
             'recurrence_template' => null,
+            'repeat_anchor_day' => null,
             'updated_by' => $actorId,
             'updated_at' => current_time('mysql', true),
         ], ['id' => $expenseId, 'group_id' => $groupId]);
@@ -1487,7 +1517,7 @@ function splitpro_update_recurring_series(WP_REST_Request $request): array|WP_Er
         }
         $payerId = filter_var($payer['user_id'], FILTER_VALIDATE_INT);
         $payerAmount = filter_var($payer['amount'], FILTER_VALIDATE_INT);
-        if (false === $payerId || false === $payerAmount || $payerAmount < 1 || in_array($payerId, $payerIds, true)) {
+        if (false === $payerId || false === $payerAmount || $payerAmount < 1 || $payerTotal > (int) $amount - $payerAmount || in_array($payerId, $payerIds, true)) {
             $wpdb->query('ROLLBACK');
             return new WP_Error('splitpro_recurring_template_invalid', __('Recurring payment contributors are invalid.', 'splitpro'), ['status' => 400]);
         }
@@ -1498,6 +1528,11 @@ function splitpro_update_recurring_series(WP_REST_Request $request): array|WP_Er
     if ($payerTotal !== (int) $amount || !in_array((int) $paidBy, $payerIds, true) || array_diff($payerIds, $participantIds)) {
         $wpdb->query('ROLLBACK');
         return new WP_Error('splitpro_recurring_template_payers_invalid', __('Recurring payment contributors must total the payment and be participants.', 'splitpro'), ['status' => 400]);
+    }
+    $validShares = splitpro_validate_expense_shares($participants, $payers, (int) $amount);
+    if (is_wp_error($validShares)) {
+        $wpdb->query('ROLLBACK');
+        return $validShares;
     }
     $memberMarks = implode(',', array_fill(0, count($participantIds), '%d'));
     $members = $wpdb->get_col($wpdb->prepare(
@@ -1535,6 +1570,9 @@ function splitpro_update_recurring_series(WP_REST_Request $request): array|WP_Er
     $updated = $wpdb->update($expenses, [
         'repeat_interval' => $interval,
         'next_repeat' => $nextRepeat,
+        'repeat_anchor_day' => $interval === $root['repeat_interval'] && substr($nextRepeat, 0, 10) === substr((string) $root['next_repeat'], 0, 10)
+            ? $root['repeat_anchor_day']
+            : splitpro_repeat_anchor((string) $root['expense_date'], $nextRepeat, $interval),
         'recurrence_template' => $encoded,
         'updated_by' => $actorId,
         'updated_at' => current_time('mysql', true),
@@ -1826,7 +1864,7 @@ function splitpro_convert_group_expenses_to_eur(WP_REST_Request $request): array
         if (!$group || null !== $group['archived_at'] || splitpro_is_fallback_group_name((string) $group['name'])) {
             return new WP_Error('splitpro_fx_group_invalid', __('Die Umrechnung ist nur in aktiven Gruppen verfügbar.', 'splitpro'), ['status' => 409]);
         }
-        $query = "SELECT * FROM {$expenses} WHERE group_id = %d AND deleted_at IS NULL AND currency <> 'EUR'";
+        $query = "SELECT *, edit_lock_until > UNIX_TIMESTAMP() AS edit_lock_active FROM {$expenses} WHERE group_id = %d AND deleted_at IS NULL AND currency <> 'EUR'";
         $rows = $wpdb->get_results('' === $expenseId
             ? $wpdb->prepare($query . ' ORDER BY id FOR UPDATE', $groupId)
             : $wpdb->prepare($query . ' AND id = %s FOR UPDATE', $groupId, $expenseId), ARRAY_A);
@@ -1836,6 +1874,10 @@ function splitpro_convert_group_expenses_to_eur(WP_REST_Request $request): array
         $convertedCount = 0;
         $skippedCount = 0;
         foreach ($rows as $row) {
+            $editLock = splitpro_check_expense_lock($row, $request);
+            if (is_wp_error($editLock)) {
+                return $editLock;
+            }
             if ('balance_transfer' === $row['source_system'] ||
                 ('SETTLEMENT' === $row['split_type'] && str_starts_with($row['name'], 'Umschuldung: '))) {
                 if ('' !== $expenseId) {
@@ -1903,6 +1945,41 @@ function splitpro_convert_group_expenses_to_eur(WP_REST_Request $request): array
             $wpdb->query('ROLLBACK');
         }
     }
+}
+
+/** Net balance equals paid amount minus that person's share of the bill. */
+function splitpro_validate_expense_shares(array $participants, array $payers, int $amount): true|WP_Error
+{
+    $invalid = new WP_Error('splitpro_invalid_expense_shares', __('Gesamtbetrag passt nicht zur Aufteilung.', 'splitpro'), ['status' => 400]);
+    $paid = [];
+    $unfunded = $amount;
+    foreach ($payers as $payer) {
+        $id = is_array($payer) ? filter_var($payer['user_id'] ?? null, FILTER_VALIDATE_INT) : false;
+        $contribution = is_array($payer) ? filter_var($payer['amount'] ?? null, FILTER_VALIDATE_INT) : false;
+        if (false === $id || false === $contribution || $id < 1 || $contribution < 0 ||
+            $contribution > $unfunded || isset($paid[$id])) {
+            return $invalid;
+        }
+        $paid[$id] = $contribution;
+        $unfunded -= $contribution;
+    }
+
+    $remaining = $amount;
+    $seen = [];
+    foreach ($participants as $participant) {
+        $id = is_array($participant) ? filter_var($participant['user_id'] ?? null, FILTER_VALIDATE_INT) : false;
+        $net = is_array($participant) ? filter_var($participant['amount'] ?? null, FILTER_VALIDATE_INT) : false;
+        if (false === $id || false === $net || $id < 1 || isset($seen[$id])) {
+            return $invalid;
+        }
+        $seen[$id] = true;
+        $contribution = $paid[$id] ?? 0;
+        if ($net > $contribution || $net < $contribution - $remaining) {
+            return $invalid;
+        }
+        $remaining -= $contribution - $net;
+    }
+    return 0 === $unfunded && 0 === $remaining && !array_diff_key($paid, $seen) ? true : $invalid;
 }
 
 function splitpro_create_expense(WP_REST_Request $request): array|WP_Error
@@ -1990,6 +2067,11 @@ function splitpro_create_expense(WP_REST_Request $request): array|WP_Error
     }
     if (array_diff($payerIds, $personIds)) {
         return new WP_Error('splitpro_invalid_payers', __('Every payer must be included in the expense participants.', 'splitpro'), ['status' => 400]);
+    }
+
+    $validShares = splitpro_validate_expense_shares($participants, $payers, (int) $amount);
+    if (is_wp_error($validShares)) {
+        return $validShares;
     }
 
     $members = $wpdb->prefix . 'splitpro_group_members';
@@ -2112,13 +2194,18 @@ function splitpro_create_expense(WP_REST_Request $request): array|WP_Error
     }
     if ('' !== $expenseId) {
         $previousExpense = $wpdb->get_row($wpdb->prepare(
-            "SELECT id, group_id, name, category, split_type, paid_by, amount, currency, original_amount, original_currency, exchange_rate, exchange_rate_date, expense_date, repeat_interval, next_repeat, recurring_id, source_system " .
+            "SELECT id, group_id, name, category, split_type, paid_by, amount, currency, original_amount, original_currency, exchange_rate, exchange_rate_date, expense_date, repeat_interval, next_repeat, repeat_anchor_day, recurring_id, source_system, edit_lock_token, edit_lock_user_id, edit_lock_until > UNIX_TIMESTAMP() AS edit_lock_active " .
             "FROM {$expenses} WHERE id = %s AND deleted_at IS NULL FOR UPDATE",
             $expenseId
         ), ARRAY_A);
         if (!$previousExpense || (int) $previousExpense['group_id'] !== $groupId) {
             $wpdb->query('ROLLBACK');
             return new WP_Error('splitpro_expense_not_found', __('Expense not found in this group.', 'splitpro'), ['status' => 404]);
+        }
+        $editLock = splitpro_check_expense_lock($previousExpense, $request);
+        if (is_wp_error($editLock)) {
+            $wpdb->query('ROLLBACK');
+            return $editLock;
         }
         if ('' !== $editedSettlementCurrency && $previousExpense['currency'] !== $editedSettlementCurrency) {
             $wpdb->query('ROLLBACK');
@@ -2161,6 +2248,12 @@ function splitpro_create_expense(WP_REST_Request $request): array|WP_Error
         if ($hasRepeatInterval) {
             $expenseUpdates['repeat_interval'] = $repeatInterval;
             $expenseUpdates['next_repeat'] = $nextRepeat;
+            $expenseUpdates['repeat_anchor_day'] = null === $nextRepeat ? null : (
+                $repeatInterval === $previousExpense['repeat_interval'] &&
+                substr($nextRepeat, 0, 10) === substr((string) $previousExpense['next_repeat'], 0, 10)
+                    ? $previousExpense['repeat_anchor_day']
+                    : splitpro_repeat_anchor($date, $nextRepeat, $repeatInterval)
+            );
         }
         $inserted = $wpdb->update($expenses, $expenseUpdates, ['id' => $expenseId, 'group_id' => $groupId]);
         if (false === $inserted || false === $wpdb->delete($participantTable, ['expense_id' => $expenseId])) {
@@ -2185,6 +2278,7 @@ function splitpro_create_expense(WP_REST_Request $request): array|WP_Error
             'expense_date' => $date,
             'repeat_interval' => $repeatInterval,
             'next_repeat' => $nextRepeat,
+            'repeat_anchor_day' => null === $nextRepeat ? null : splitpro_repeat_anchor($date, $nextRepeat, $repeatInterval),
             'created_at' => $now,
             'updated_at' => $now,
         ]);
@@ -2349,7 +2443,7 @@ function splitpro_delete_expense(WP_REST_Request $request): array|WP_Error
         );
     }
     $expense = $wpdb->get_row($wpdb->prepare(
-        "SELECT id, name, amount, currency, repeat_interval FROM {$expenses} " .
+        "SELECT id, name, amount, currency, repeat_interval, edit_lock_token, edit_lock_user_id, edit_lock_until > UNIX_TIMESTAMP() AS edit_lock_active FROM {$expenses} " .
         'WHERE id = %s AND group_id = %d AND deleted_at IS NULL FOR UPDATE',
         $expenseId,
         $groupId
@@ -2357,6 +2451,11 @@ function splitpro_delete_expense(WP_REST_Request $request): array|WP_Error
     if (!$expense) {
         $wpdb->query('ROLLBACK');
         return new WP_Error('splitpro_expense_not_found', __('Expense not found.', 'splitpro'), ['status' => 404]);
+    }
+    $editLock = splitpro_check_expense_lock($expense, $request);
+    if (is_wp_error($editLock)) {
+        $wpdb->query('ROLLBACK');
+        return $editLock;
     }
     if (!empty($expense['repeat_interval'])) {
         $wpdb->query('ROLLBACK');
@@ -2415,7 +2514,9 @@ function splitpro_move_expense(WP_REST_Request $request): array|WP_Error
     $expenseId = (string) $request['expense_id'];
     $now = current_time('mysql', true);
 
-    $wpdb->query('START TRANSACTION');
+    if (false === $wpdb->query('START TRANSACTION')) {
+        return new WP_Error('splitpro_expense_move_failed', __('Could not move expense.', 'splitpro'), ['status' => 500]);
+    }
     $lockedGroups = $wpdb->get_results($wpdb->prepare(
         "SELECT id, archived_at FROM {$groups} WHERE id IN (%d, %d) ORDER BY id FOR UPDATE",
         min($sourceGroupId, $targetGroupId),
@@ -2443,13 +2544,18 @@ function splitpro_move_expense(WP_REST_Request $request): array|WP_Error
         return new WP_Error('splitpro_target_group_archived', __('Expenses cannot be moved into an archived group.', 'splitpro'), ['status' => 409]);
     }
     $expense = $wpdb->get_row($wpdb->prepare(
-        "SELECT group_id FROM {$expenses} WHERE id = %s AND group_id = %d AND deleted_at IS NULL FOR UPDATE",
+        "SELECT group_id, name, edit_lock_token, edit_lock_user_id, edit_lock_until > UNIX_TIMESTAMP() AS edit_lock_active FROM {$expenses} WHERE id = %s AND group_id = %d AND deleted_at IS NULL FOR UPDATE",
         $expenseId,
         $sourceGroupId
     ), ARRAY_A);
     if (!$expense) {
         $wpdb->query('ROLLBACK');
         return new WP_Error('splitpro_expense_not_found', __('Expense not found in the source group.', 'splitpro'), ['status' => 404]);
+    }
+    $editLock = splitpro_check_expense_lock($expense, $request);
+    if (is_wp_error($editLock)) {
+        $wpdb->query('ROLLBACK');
+        return $editLock;
     }
     $isTargetMember = $wpdb->get_var($wpdb->prepare(
         "SELECT 1 FROM {$members} WHERE group_id = %d AND user_id = %d",
@@ -2485,6 +2591,23 @@ function splitpro_move_expense(WP_REST_Request $request): array|WP_Error
         $wpdb->query('ROLLBACK');
         return new WP_Error('splitpro_expense_move_failed', __('Could not move expense.', 'splitpro'), ['status' => 500]);
     }
-    $wpdb->query('COMMIT');
+    foreach ([$sourceGroupId, $targetGroupId] as $auditGroupId) {
+        if (!splitpro_audit_record(
+            $auditGroupId,
+            $expenseId,
+            'expense_moved',
+            sprintf(__('Ausgabe verschoben: %s', 'splitpro'), $expense['name']),
+            ['source_group_id' => $sourceGroupId, 'target_group_id' => $targetGroupId],
+            null,
+            $personId
+        )) {
+            $wpdb->query('ROLLBACK');
+            return new WP_Error('splitpro_audit_log_write_failed', __('Could not record this payment change.', 'splitpro'), ['status' => 500]);
+        }
+    }
+    if (false === $wpdb->query('COMMIT')) {
+        $wpdb->query('ROLLBACK');
+        return new WP_Error('splitpro_expense_move_failed', __('Could not move expense.', 'splitpro'), ['status' => 500]);
+    }
     return ['id' => $expenseId, 'source_group_id' => $sourceGroupId, 'target_group_id' => $targetGroupId, 'moved' => true];
 }

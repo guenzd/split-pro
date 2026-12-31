@@ -21,6 +21,9 @@ function splitpro_import_splitwise_backup(array $backup, int $actorId, array $wo
     if (!user_can($actorId, 'manage_options')) {
         return new WP_Error('splitpro_import_forbidden', __('Only WordPress administrators can import Splitwise data.', 'splitpro'), ['status' => 403]);
     }
+    if ($createWordPressUsers && !user_can($actorId, 'create_users')) {
+        return new WP_Error('splitpro_import_create_users_forbidden', __('Du darfst keine WordPress-Konten erstellen.', 'splitpro'), ['status' => 403]);
+    }
     if (!isset($backup['user']['id'], $backup['groups'], $backup['friends'], $backup['expenses']) || !is_array($backup['groups']) || !is_array($backup['friends']) || !is_array($backup['expenses'])) {
         return new WP_Error('splitpro_import_invalid_backup', __('The Splitwise backup is missing required data.', 'splitpro'), ['status' => 400]);
     }
@@ -1447,7 +1450,7 @@ function splitpro_import_group(string $source, string $externalId, string $name,
     ));
     if ($existing) {
         $defaulted = $wpdb->query($wpdb->prepare(
-            "UPDATE {$groups} SET default_currency = 'EUR' WHERE id = %d AND (default_currency IS NULL OR default_currency = '')",
+            "UPDATE {$groups} SET default_currency = 'EUR' WHERE id = %d AND BINARY TRIM(name) <> 'Ausgabe ohne Gruppe' AND (default_currency IS NULL OR default_currency = '')",
             (int) $existing
         ));
         if (false === $defaulted) {
@@ -1457,11 +1460,11 @@ function splitpro_import_group(string $source, string $externalId, string $name,
     }
     $inserted = $wpdb->insert($groups, [
         'name' => mb_substr('' === $name ? __('Imported Splitwise group', 'splitpro') : $name, 0, 191),
-        'default_currency' => 'EUR',
+        'default_currency' => splitpro_is_fallback_group_name($name) ? null : 'EUR',
         'created_by' => $actorId,
         'source_system' => $source,
         'source_id' => $externalId,
-        'archived_at' => $placeholder ? $now : null,
+        'archived_at' => $placeholder && !splitpro_is_fallback_group_name($name) ? $now : null,
         'created_at' => $now,
         'updated_at' => $now,
     ]);

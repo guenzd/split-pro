@@ -1,4 +1,11 @@
 export const localeCatalog: Record<string, [string, string]> = {
+  'Ausgabe verschoben': ['Expense moved', 'Dépense déplacée'],
+  'Weitere Belege laden': ['Load more receipts', 'Charger d’autres justificatifs'],
+  'Weitere Kommentare laden': ['Load more comments', 'Charger d’autres commentaires'],
+  'Die Bearbeitungssperre ist abgelaufen. Öffne die Ausgabe erneut.': [
+    'The edit lock has expired. Open the expense again.',
+    'Le verrou de modification a expiré. Rouvre la dépense.',
+  ],
   'Du schuldest': ['You owe', 'Vous devez'],
   'Du bekommst': ["You're owed", 'On vous doit'],
   'Die Anfrage ist fehlgeschlagen.': ['The request failed.', 'La demande a échoué.'],

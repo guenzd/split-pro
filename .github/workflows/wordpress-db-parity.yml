@@ -1,34 +1,93 @@
-name: WordPress database parity
+name: WordPress database checks
 
 on:
   pull_request:
+    paths:
+      - 'wordpress-port/**'
+      - '.github/workflows/wordpress-db-parity.yml'
   push:
     branches: [main, wordpress-port]
+    paths:
+      - 'wordpress-port/**'
+      - '.github/workflows/wordpress-db-parity.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  parity:
-    name: PostgreSQL, MariaDB, and MySQL SQL parity
+  integration:
+    name: WordPress on ${{ matrix.database.name }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        database:
+          - name: MariaDB 10.11
+            image: mariadb:10.11
+          - name: MySQL 8.0
+            image: mysql:8.0
+
+    services:
+      db:
+        image: ${{ matrix.database.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: splitpro-ci-root
+          MYSQL_DATABASE: splitpro
+          MYSQL_USER: splitpro
+          MYSQL_PASSWORD: splitpro-ci
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    env:
+      DB_HOST: 127.0.0.1
+      DB_NAME: splitpro
+      DB_USER: splitpro
+      DB_PASSWORD: splitpro-ci
+
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Install PHP with database drivers
+      - name: Install PHP and WP-CLI
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: pdo_mysql, pdo_pgsql
+          extensions: mysqli, pdo_mysql, mbstring
+          tools: wp-cli
+          coverage: none
 
-      - name: Run database parity fixtures
+      - name: Run SQL balance fixtures
         env:
-          PHASE1_CONTAINER_CLI: docker
-        run: sh wordpress-port/tests/apple-container-phase1.sh test
+          DB_PORT: ${{ job.services.db.ports[3306] }}
+        run: |
+          php wordpress-port/tests/balance-parity.php \
+            "mysql:host=$DB_HOST;port=$DB_PORT;dbname=$DB_NAME;charset=utf8mb4" \
+            "$DB_USER" "$DB_PASSWORD"
 
-      - name: Remove disposable database containers
-        if: always()
+      - name: Install WordPress and activate SplitPro
         env:
-          PHASE1_CONTAINER_CLI: docker
-        run: sh wordpress-port/tests/apple-container-phase1.sh stop
+          DB_PORT: ${{ job.services.db.ports[3306] }}
+        run: |
+          wp_path="$RUNNER_TEMP/splitpro-wordpress"
+          wp core download --path="$wp_path" --version=7.2
+          wp config create --path="$wp_path" --dbhost="$DB_HOST:$DB_PORT" \
+            --dbname="$DB_NAME" --dbuser="$DB_USER" --dbpass="$DB_PASSWORD" --skip-check
+          wp core install --path="$wp_path" --url="http://localhost" --title="SplitPro CI" \
+            --admin_user=splitpro-ci --admin_password=splitpro-ci-admin --admin_email=splitpro-ci@example.test --skip-email
+          cp -R wordpress-port/splitpro "$wp_path/wp-content/plugins/"
+          wp plugin activate splitpro --path="$wp_path"
+
+      - name: Test REST, balances, recurrence, and privacy
+        run: |
+          tests="$RUNNER_TEMP/splitpro-wordpress/wp-content/plugins/splitpro/tests"
+          php "$tests/rest-api-groups.php"
+          php "$tests/balance-transfer.php"
+          php "$tests/recurrence-series-audit.php"
+          php "$tests/account-privacy.php"

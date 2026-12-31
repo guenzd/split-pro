@@ -29,12 +29,22 @@ function splitpro_process_due_recurring_expenses(?string $nowValue = null, ?int 
     $query = "SELECT id FROM {$expenses} WHERE repeat_interval IN ('DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY') " .
         "AND next_repeat IS NOT NULL AND next_repeat <= %s AND deleted_at IS NULL{$groupFilter} ORDER BY next_repeat LIMIT 1000";
     $dueIds = $wpdb->get_col(null === $groupId ? $wpdb->prepare($query, $nowSql) : $wpdb->prepare($query, $nowSql, $groupId));
+    if ($wpdb->last_error) {
+        return new WP_Error('splitpro_recurrence_load_failed', __('Wiederholungen konnten nicht geladen werden.', 'splitpro'));
+    }
     $createdCount = 0;
     foreach ($dueIds as $expenseId) {
         for ($catchup = 0; $catchup < 100; $catchup++) {
-            $created = splitpro_create_due_recurring_occurrence((string) $expenseId, $now);
+            try {
+                $created = splitpro_create_due_recurring_occurrence((string) $expenseId, $now);
+            } catch (Throwable) {
+                $wpdb->query('ROLLBACK');
+                error_log(sprintf('SplitPro skipped recurring expense %s after an unexpected error.', $expenseId));
+                break;
+            }
             if (is_wp_error($created)) {
-                return $created;
+                error_log(sprintf('SplitPro skipped recurring expense %s (%s).', $expenseId, $created->get_error_code()));
+                break;
             }
             if (!$created) {
                 break;
@@ -97,7 +107,24 @@ function splitpro_create_due_recurring_occurrence(string $expenseId, DateTimeImm
         $expenseId,
         $occurrenceSql
     ));
-    $next = splitpro_next_recurrence_date($occurrence, $interval);
+    $anchor = (int) ($parent['repeat_anchor_day'] ?? 0);
+    if ($anchor === 0) {
+        $anchor = (int) $occurrence->format('j');
+        $originalDay = (int) substr($parent['expense_date'], 8, 2);
+        if ('MONTHLY' === $interval && $originalDay > $anchor) {
+            $previous = $occurrence->modify('first day of previous month');
+            if ($anchor === (int) $occurrence->format('t') ||
+                ($anchor === (int) $previous->format('t') && $wpdb->get_var($wpdb->prepare(
+                    "SELECT 1 FROM {$expenses} WHERE recurring_id = %s AND recurrence_at >= %s AND recurrence_at < %s LIMIT 1",
+                    $expenseId,
+                    $previous->format('Y-m-01 00:00:00'),
+                    $occurrence->format('Y-m-01 00:00:00')
+                )))) {
+                $anchor = $originalDay;
+            }
+        }
+    }
+    $next = splitpro_next_recurrence_date($occurrence, $interval, $anchor);
     if (is_wp_error($next)) {
         $wpdb->query('ROLLBACK');
         return $next;
@@ -105,6 +132,45 @@ function splitpro_create_due_recurring_occurrence(string $expenseId, DateTimeImm
     $nowSql = current_time('mysql', true);
     $createdOccurrence = false;
     if (!$existing) {
+        $sourcePayer = (int) ($template['paid_by'] ?? $parent['paid_by']);
+        $participantRows = $template['participants'] ?? $wpdb->get_results($wpdb->prepare(
+            "SELECT user_id, amount FROM {$participants} WHERE expense_id = %s ORDER BY user_id",
+            $expenseId
+        ), ARRAY_A);
+        $payers = $wpdb->prefix . 'splitpro_expense_payers';
+        $payerRows = $template['payers'] ?? $wpdb->get_results($wpdb->prepare(
+            "SELECT user_id, amount FROM {$payers} WHERE expense_id = %s ORDER BY user_id",
+            $expenseId
+        ), ARRAY_A);
+        if (!is_array($participantRows) || count($participantRows) < 2 || !is_array($payerRows)) {
+            $wpdb->query('ROLLBACK');
+            return new WP_Error('splitpro_recurrence_split_missing', __('Die Aufteilung der wiederkehrenden Buchung fehlt.', 'splitpro'));
+        }
+        $sourceAmount = (int) ($template['amount'] ?? $parent['amount']);
+        $payerRows = $payerRows ?: [['user_id' => $sourcePayer, 'amount' => $sourceAmount]];
+        if (null !== $parent['group_id']) {
+            $ids = array_values(array_unique(array_map('intval', [
+                $sourcePayer,
+                ...array_column($participantRows, 'user_id'),
+                ...array_column($payerRows, 'user_id'),
+            ])));
+            $marks = implode(',', array_fill(0, count($ids), '%d'));
+            $eligible = $wpdb->get_col($wpdb->prepare(
+                "SELECT m.user_id FROM {$wpdb->prefix}splitpro_group_members m
+                 LEFT JOIN {$wpdb->prefix}splitpro_imported_people i ON i.id = m.user_id AND i.source_system = 'wordpress_deleted'
+                 WHERE m.group_id = %d AND m.user_id IN ({$marks}) AND i.id IS NULL",
+                array_merge([(int) $parent['group_id']], $ids)
+            ));
+            if ($wpdb->last_error || count($eligible) !== count($ids)) {
+                $wpdb->query('ROLLBACK');
+                return new WP_Error('splitpro_recurrence_member_missing', __('Die Wiederholung enthält ein ehemaliges Gruppenmitglied.', 'splitpro'));
+            }
+        }
+        $validShares = splitpro_validate_expense_shares($participantRows, $payerRows, $sourceAmount);
+        if (is_wp_error($validShares)) {
+            $wpdb->query('ROLLBACK');
+            return $validShares;
+        }
         $sourceCurrency = (string) ($template['currency'] ?? $parent['currency']);
         if (isset($group) && !splitpro_is_fallback_group_name((string) $group['name']) && 'EUR' !== $sourceCurrency) {
             $rates = splitpro_get_ecb_exchange_rates();
@@ -112,26 +178,12 @@ function splitpro_create_due_recurring_occurrence(string $expenseId, DateTimeImm
                 $wpdb->query('ROLLBACK');
                 return $rates;
             }
-            $sourceAmount = (int) ($template['amount'] ?? $parent['amount']);
-            $sourcePayer = (int) ($template['paid_by'] ?? $parent['paid_by']);
-            $participantRows = $template['participants'] ?? $wpdb->get_results($wpdb->prepare(
-                "SELECT user_id, amount FROM {$participants} WHERE expense_id = %s ORDER BY user_id",
-                $expenseId
-            ), ARRAY_A);
-            $payerRows = $template['payers'] ?? $wpdb->get_results($wpdb->prepare(
-                "SELECT user_id, amount FROM {$wpdb->prefix}splitpro_expense_payers WHERE expense_id = %s ORDER BY user_id",
-                $expenseId
-            ), ARRAY_A);
-            if (!is_array($participantRows) || count($participantRows) < 2 || !is_array($payerRows)) {
-                $wpdb->query('ROLLBACK');
-                return new WP_Error('splitpro_recurrence_split_missing', __('Die Aufteilung der wiederkehrenden Buchung fehlt.', 'splitpro'));
-            }
             $conversion = splitpro_convert_expense_amounts(
                 $sourceAmount,
                 $sourceCurrency,
                 $sourcePayer,
                 $participantRows,
-                $payerRows ?: [['user_id' => $sourcePayer, 'amount' => $sourceAmount]],
+                $payerRows,
                 $rates['rates']
             );
             if (is_wp_error($conversion)) {
@@ -172,17 +224,7 @@ function splitpro_create_due_recurring_occurrence(string $expenseId, DateTimeImm
             return new WP_Error('splitpro_recurrence_insert_failed', __('Could not create a recurring expense occurrence.', 'splitpro'));
         }
         $createdOccurrence = true;
-        $rows = $template['participants'] ?? null;
-        if (!is_array($rows) || count($rows) < 2) {
-            $rows = $wpdb->get_results($wpdb->prepare(
-                "SELECT user_id, amount FROM {$participants} WHERE expense_id = %s",
-                $expenseId
-            ), ARRAY_A);
-        }
-        if (count($rows) < 2) {
-            $wpdb->query('ROLLBACK');
-            return new WP_Error('splitpro_recurrence_split_missing', __('A recurring expense has no valid participant split.', 'splitpro'));
-        }
+        $rows = $template['participants'] ?? $participantRows;
         foreach ($rows as $row) {
             if (false === $wpdb->insert($participants, [
                 'expense_id' => $id,
@@ -193,24 +235,7 @@ function splitpro_create_due_recurring_occurrence(string $expenseId, DateTimeImm
                 return new WP_Error('splitpro_recurrence_split_copy_failed', __('Could not copy recurring expense participants.', 'splitpro'));
             }
         }
-        $payers = $wpdb->prefix . 'splitpro_expense_payers';
-        $payerRows = $template['payers'] ?? null;
-        if (!is_array($payerRows)) {
-            $payerRows = $wpdb->get_results($wpdb->prepare(
-                "SELECT user_id, amount FROM {$payers} WHERE expense_id = %s",
-                $expenseId
-            ), ARRAY_A);
-        }
-        if (!is_array($payerRows)) {
-            $wpdb->query('ROLLBACK');
-            return new WP_Error('splitpro_recurrence_payers_missing', __('A recurring payment has invalid payer data.', 'splitpro'));
-        }
-        if (!$payerRows) {
-            $payerRows = [[
-                'user_id' => (int) $parent['paid_by'],
-                'amount' => (int) $parent['amount'],
-            ]];
-        }
+        $payerRows = $template['payers'] ?? $payerRows;
         foreach ($payerRows as $row) {
             if (false === $wpdb->insert($payers, [
                 'expense_id' => $id,
@@ -222,7 +247,7 @@ function splitpro_create_due_recurring_occurrence(string $expenseId, DateTimeImm
             }
         }
     }
-    $updated = $wpdb->update($expenses, ['next_repeat' => $next->format('Y-m-d H:i:s.u')], ['id' => $expenseId]);
+    $updated = $wpdb->update($expenses, ['next_repeat' => $next->format('Y-m-d H:i:s.u'), 'repeat_anchor_day' => $anchor], ['id' => $expenseId]);
     if (false === $updated) {
         $wpdb->query('ROLLBACK');
         return new WP_Error('splitpro_recurrence_advance_failed', __('Could not advance the next recurring expense date.', 'splitpro'));
@@ -252,29 +277,42 @@ function splitpro_recurrence_date(string $value): DateTimeImmutable|WP_Error
     }
 }
 
-function splitpro_next_recurrence_date(DateTimeImmutable $date, string $interval): DateTimeImmutable|WP_Error
+function splitpro_next_recurrence_date(DateTimeImmutable $date, string $interval, ?int $anchor = null): DateTimeImmutable|WP_Error
 {
     return match ($interval) {
         'DAILY' => $date->modify('+1 day'),
         'WEEKLY' => $date->modify('+1 week'),
-        'MONTHLY' => splitpro_monthly_recurrence_date($date),
-        'YEARLY' => splitpro_yearly_recurrence_date($date),
+        'MONTHLY' => splitpro_monthly_recurrence_date($date, $anchor),
+        'YEARLY' => splitpro_yearly_recurrence_date($date, $anchor),
         default => new WP_Error('splitpro_recurrence_interval_invalid', __('A recurring expense has an unsupported interval.', 'splitpro')),
     };
 }
 
-function splitpro_monthly_recurrence_date(DateTimeImmutable $date): DateTimeImmutable
+function splitpro_monthly_recurrence_date(DateTimeImmutable $date, ?int $anchor = null): DateTimeImmutable
 {
     $targetMonth = $date->modify('first day of next month');
-    $day = min((int) $date->format('j'), (int) $targetMonth->format('t'));
+    $day = min($anchor ?? (int) $date->format('j'), (int) $targetMonth->format('t'));
     return $targetMonth->setDate((int) $targetMonth->format('Y'), (int) $targetMonth->format('n'), $day)
         ->setTime((int) $date->format('G'), (int) $date->format('i'), (int) $date->format('s'), (int) $date->format('u'));
 }
 
-function splitpro_yearly_recurrence_date(DateTimeImmutable $date): DateTimeImmutable
+function splitpro_yearly_recurrence_date(DateTimeImmutable $date, ?int $anchor = null): DateTimeImmutable
 {
     $year = (int) $date->format('Y') + 1;
     $month = (int) $date->format('n');
-    $day = min((int) $date->format('j'), cal_days_in_month(CAL_GREGORIAN, $month, $year));
+    $day = min($anchor ?? (int) $date->format('j'), cal_days_in_month(CAL_GREGORIAN, $month, $year));
     return $date->setDate($year, $month, $day);
+}
+
+/** Preserve the original calendar day if the suggested next date was clipped. */
+function splitpro_repeat_anchor(string $date, string $nextRepeat, string $interval): int
+{
+    $first = splitpro_recurrence_date($date);
+    if ($first instanceof DateTimeImmutable) {
+        $suggested = splitpro_next_recurrence_date($first, $interval);
+        if ($suggested instanceof DateTimeImmutable && $suggested->format('Y-m-d') === substr($nextRepeat, 0, 10)) {
+            return (int) $first->format('j');
+        }
+    }
+    return (int) substr($nextRepeat, 8, 2);
 }

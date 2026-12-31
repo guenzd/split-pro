@@ -27,11 +27,19 @@ function splitpro_list_group_comments(WP_REST_Request $request): array|WP_Error
     global $wpdb;
     $notes = $wpdb->prefix . 'splitpro_expense_notes';
     $expenses = $wpdb->prefix . 'splitpro_expenses';
+    $expenseId = (string) $request['expense_id'];
+    $where = 'WHERE e.group_id = %d AND e.deleted_at IS NULL';
+    $params = [(int) $request['id']];
+    if ('' !== $expenseId) {
+        $where .= ' AND e.id = %s';
+        $params[] = $expenseId;
+    }
+    $params[] = absint($request->get_param('offset'));
     $rows = $wpdb->get_results($wpdb->prepare(
         "SELECT n.id, n.expense_id, n.author_name, n.body, n.created_at " .
         "FROM {$notes} n INNER JOIN {$expenses} e ON e.id = n.expense_id " .
-        'WHERE e.group_id = %d AND e.deleted_at IS NULL ORDER BY n.created_at ASC, n.id ASC',
-        (int) $request['id']
+        "{$where} ORDER BY n.created_at ASC, n.id ASC LIMIT 30 OFFSET %d",
+        $params
     ), ARRAY_A);
     if (!is_array($rows)) {
         return new WP_Error('splitpro_comment_list_failed', __('Could not list payment comments.', 'splitpro'), ['status' => 500]);

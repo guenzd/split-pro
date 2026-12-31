@@ -1,6 +1,14 @@
 <?php
 
 return [
+    'Du darfst nur bekannte Mitglieder hinzufügen.' => ['en' => 'You can only add known members.', 'fr' => 'Tu peux seulement ajouter des membres connus.'],
+    'Du darfst keine WordPress-Konten erstellen.' => ['en' => 'You cannot create WordPress accounts.', 'fr' => 'Tu ne peux pas créer de comptes WordPress.'],
+    'Wiederholungen konnten nicht geladen werden.' => ['en' => 'Could not load recurring expenses.', 'fr' => 'Impossible de charger les dépenses récurrentes.'],
+    'Die Wiederholung enthält ein ehemaliges Gruppenmitglied.' => ['en' => 'The series includes a former group member.', 'fr' => 'La série comprend un ancien membre du groupe.'],
+    'Ausgabe verschoben: %s' => ['en' => 'Expense moved: %s', 'fr' => 'Dépense déplacée : %s'],
+    'Diese Ausgabe wird bereits bearbeitet. Versuche es gleich noch einmal.' => ['en' => 'This expense is already being edited. Try again shortly.', 'fr' => 'Cette dépense est déjà en cours de modification. Réessaie dans un instant.'],
+    'Die Bearbeitungssperre ist abgelaufen. Öffne die Ausgabe erneut.' => ['en' => 'The edit lock has expired. Open the expense again.', 'fr' => 'Le verrou de modification a expiré. Rouvre la dépense.'],
+    'Die Bearbeitungssperre konnte nicht gespeichert werden.' => ['en' => 'Could not save the edit lock.', 'fr' => 'Impossible d’enregistrer le verrou de modification.'],
     '%s einem Konto zuordnen' => ['en' => 'Assign %s to an account', 'fr' => 'Associer %s à un compte'],
     'Admin öffnen' => ['en' => 'Open admin', 'fr' => 'Ouvrir l’administration'],
     'Alle SplitPro-Daten wurden gelöscht. WordPress-Konten bleiben erhalten.' => ['en' => 'SplitPro data was deleted. WordPress accounts were kept.', 'fr' => 'Les données SplitPro ont été supprimées. Les comptes WordPress ont été conservés.'],

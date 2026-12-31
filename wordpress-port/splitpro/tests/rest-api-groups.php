@@ -15,7 +15,11 @@ if (!defined('ABSPATH')) {
 function splitpro_test_request(string $method, string $path, array $body = []): WP_REST_Response
 {
     $request = new WP_REST_Request($method, $path);
-    $request->set_body_params($body);
+    if ('GET' === $method) {
+        $request->set_query_params($body);
+    } else {
+        $request->set_body_params($body);
+    }
     $response = rest_do_request($request);
     if (is_wp_error($response)) {
         throw new RuntimeException($response->get_error_message());
@@ -180,6 +184,9 @@ try {
     if (!$listedGroup || 'EUR' !== $listedGroup['default_currency']) {
         throw new RuntimeException('Existing groups without a currency must be normalized to EUR.');
     }
+    if (null !== $wpdb->get_var($wpdb->prepare("SELECT default_currency FROM {$wpdb->prefix}splitpro_groups WHERE id = %d", $groupId))) {
+        throw new RuntimeException('Listing groups unexpectedly wrote to the database.');
+    }
     $targetGroup = splitpro_test_expect_status(
         splitpro_test_request('POST', '/splitpro/v1/groups', ['name' => 'Move target', 'default_currency' => 'EUR']),
         200,
@@ -296,6 +303,14 @@ try {
         ['user_id' => $memberId, 'amount' => '400'],
     ];
     splitpro_test_expect_status(splitpro_test_request('POST', $expensePath, $invalidPayerExpense), 400, 'reject payer totals that differ from payment amount');
+    $invalidShares = $validExpense;
+    $invalidShares['participants'][0]['amount'] = (string) ((int) $validExpense['amount'] + 1);
+    $invalidShares['participants'][1]['amount'] = (string) (-((int) $validExpense['amount'] + 1));
+    $invalidShares = splitpro_test_expect_status(splitpro_test_request('POST', $expensePath, $invalidShares), 400, 'reject shares outside the expense amount');
+    if ('splitpro_invalid_expense_shares' !== ($invalidShares['code'] ?? null)) {
+        throw new RuntimeException('An invalid share did not return the correct error.');
+    }
+
     $nonmemberExpense = $validExpense;
     $nonmemberExpense['participants'][1]['user_id'] = $outsiderId;
     splitpro_test_expect_status(splitpro_test_request('POST', $expensePath, $nonmemberExpense), 403, 'reject nonmember participants');
@@ -336,6 +351,18 @@ try {
     if (empty($moved['moved']) || (int) $moved['target_group_id'] !== $targetGroupId) {
         throw new RuntimeException('Expense move did not return the destination group.');
     }
+    foreach ([$groupId, $targetGroupId] as $auditGroupId) {
+        $moveLog = splitpro_test_expect_status(
+            splitpro_test_request('GET', '/splitpro/v1/groups/' . $auditGroupId . '/activity'),
+            200,
+            'load move audit'
+        );
+        if (!array_filter($moveLog, static fn (array $entry): bool =>
+            'expense_moved' === $entry['action'] && $movable['id'] === $entry['expense_id'])) {
+            throw new RuntimeException('The moved expense is missing from a group audit log.');
+        }
+    }
+
     wp_set_current_user($memberId);
     splitpro_test_expect_status(
         splitpro_test_request('PATCH', '/splitpro/v1/groups/' . $groupId, ['name' => 'Member must not edit']),
@@ -470,6 +497,95 @@ try {
     if (is_wp_error($monthEnd) || '2026-02-28' !== $monthEnd->format('Y-m-d')) {
         throw new RuntimeException('Monthly recurrence did not clamp correctly at month end.');
     }
+
+    $seriesPath = '/splitpro/v1/groups/' . $recurrenceGroupId . '/expenses';
+    splitpro_test_expect_status(splitpro_test_request('POST', '/splitpro/v1/groups/' . $recurrenceGroupId . '/members', ['wordpress_user_id' => $removableId]), 200, 'add member to recurrence group');
+    $inactiveSeries = splitpro_test_expect_status(splitpro_test_request('POST', $seriesPath, [
+        'name' => 'Series with removed member',
+        'currency' => 'EUR',
+        'paid_by' => $adminId,
+        'amount' => '100',
+        'expense_date' => '2026-01-30',
+        'repeat_interval' => 'MONTHLY',
+        'next_repeat' => '2026-02-27',
+        'participants' => [
+            ['user_id' => $adminId, 'amount' => '0'],
+            ['user_id' => $removableId, 'amount' => '0'],
+        ],
+    ]), 200, 'create series with removable member');
+    splitpro_test_expect_status(splitpro_test_request('DELETE', '/splitpro/v1/groups/' . $recurrenceGroupId . '/members/' . $removableId), 200, 'remove settled series member');
+    $monthEndSeries = splitpro_test_expect_status(splitpro_test_request('POST', $seriesPath, [
+        'name' => 'Month-end series',
+        'currency' => 'EUR',
+        'paid_by' => $adminId,
+        'amount' => '100',
+        'expense_date' => '2026-01-31',
+        'repeat_interval' => 'MONTHLY',
+        'next_repeat' => '2026-02-28',
+        'participants' => [
+            ['user_id' => $adminId, 'amount' => '50'],
+            ['user_id' => $memberId, 'amount' => '-50'],
+        ],
+    ]), 200, 'create month-end series');
+    splitpro_process_due_recurring_expenses('2026-03-31T12:00:00Z', $recurrenceGroupId);
+    $dates = $wpdb->get_col($wpdb->prepare(
+        "SELECT DATE(expense_date) FROM {$wpdb->prefix}splitpro_expenses WHERE recurring_id = %s ORDER BY expense_date",
+        $monthEndSeries['id']
+    ));
+    $inactiveCount = $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM {$wpdb->prefix}splitpro_expenses WHERE recurring_id = %s",
+        $inactiveSeries['id']
+    ));
+    if (['2026-02-28', '2026-03-31'] !== $dates || 0 !== (int) $inactiveCount) {
+        throw new RuntimeException('A blocked series interfered with a valid series or the month end shifted.');
+    }
+    $lastExpenseId = '';
+    for ($index = 0; $index < 101; ++$index) {
+        $lastExpenseId = wp_generate_uuid4();
+        if (false === $wpdb->insert($wpdb->prefix . 'splitpro_expenses', [
+            'id' => $lastExpenseId, 'name' => 'Pagination fixture', 'group_id' => $recurrenceGroupId,
+            'paid_by' => $adminId, 'added_by' => $adminId, 'currency' => 'EUR', 'amount' => 100,
+            'expense_date' => '2026-03-01 00:00:00', 'created_at' => '2026-03-01 00:00:00',
+            'updated_at' => '2026-03-01 00:00:00',
+        ])) {
+            throw new RuntimeException('Could not create pagination fixture.');
+        }
+    }
+    for ($index = 0; $index < 31; ++$index) {
+        $note = $wpdb->insert($wpdb->prefix . 'splitpro_expense_notes', [
+            'expense_id' => $lastExpenseId, 'user_id' => $adminId, 'author_name' => 'Fixture',
+            'body' => 'Fixture comment', 'created_at' => '2026-03-01 00:00:00',
+        ]);
+        $receipt = $wpdb->insert($wpdb->prefix . 'splitpro_expense_attachments', [
+            'expense_id' => $lastExpenseId, 'uploaded_by' => $adminId, 'original_name' => 'fixture.pdf',
+            'mime_type' => 'application/pdf', 'file_size' => 1, 'file_data' => 'x',
+            'created_at' => '2026-03-01 00:00:00',
+        ]);
+        if (false === $note || false === $receipt) {
+            throw new RuntimeException('Could not create receipt or comment fixture.');
+        }
+    }
+    foreach ([
+        [$seriesPath, ['search' => 'Pagination fixture'], 100],
+        ["{$seriesPath}/{$lastExpenseId}/attachments", [], 30],
+        ["{$seriesPath}/{$lastExpenseId}/comments", [], 30],
+    ] as [$path, $params, $limit]) {
+        $pageOne = splitpro_test_expect_status(splitpro_test_request('GET', $path, $params), 200, 'first paginated result');
+        $pageTwo = splitpro_test_expect_status(splitpro_test_request('GET', $path, $params + ['offset' => $limit]), 200, 'second paginated result');
+        if ($limit !== count($pageOne) || 1 !== count($pageTwo) || array_intersect(array_column($pageOne, 'id'), array_column($pageTwo, 'id'))) {
+            throw new RuntimeException('Pagination did not return disjoint bounded pages.');
+        }
+    }
+    wp_set_current_user($outsiderId);
+    $restrictedGroup = splitpro_test_expect_status(splitpro_test_request('POST', '/splitpro/v1/groups', ['name' => 'Restricted invitations']), 200, 'create group as non-admin');
+    $groupIds[] = (int) $restrictedGroup['id'];
+    $memberPath = '/splitpro/v1/groups/' . $restrictedGroup['id'] . '/members';
+    splitpro_test_expect_status(splitpro_test_request('POST', $memberPath, ['wordpress_user_id' => $adminId]), 403, 'block arbitrary ID for group owner');
+    splitpro_test_expect_status(splitpro_test_request('POST', $memberPath, [
+        'wordpress_user_email' => 'restricted-fixture@example.test',
+        'create_account' => true,
+    ]), 403, 'block user creation for group owner');
+    wp_set_current_user($adminId);
 
     echo "PASS: concurrent archive/write guard, expense reassignment, group update, balance-safe member removal/leave, archive, read-only guard, restore, idempotent monthly recurrence\n";
 } catch (Throwable $exception) {

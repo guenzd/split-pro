@@ -273,6 +273,7 @@ declare global {
       appUrl: string;
       accountUrl: string;
       canImport: boolean;
+      canInviteNewMembers: boolean;
       currentUserId: number;
     };
   }
@@ -301,6 +302,21 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   // Endpoint DTOs are kept in the typed call sites below.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   return body as T;
+}
+
+interface ExpenseEditLock {
+  path: string;
+  token: string;
+}
+
+function releaseExpenseLock(lock: ExpenseEditLock) {
+  void api(lock.path, {
+    method: 'DELETE',
+    headers: { 'X-SplitPro-Edit-Lock': lock.token },
+    keepalive: true,
+  }).catch(() => {
+    // The server expires abandoned locks.
+  });
 }
 
 function apiPathWithQuery(path: string, values: Record<string, string>): string {
@@ -537,6 +553,7 @@ function auditSummary(summary: string): string {
     'Zahlung erstellt',
     'Zahlung bearbeitet',
     'Zahlung gelöscht',
+    'Ausgabe verschoben',
     'In Euro umgerechnet',
     'Gruppe bearbeitet',
     'Mitglied hinzugefügt',
@@ -988,6 +1005,7 @@ const App = () => {
   );
   const [groupListExpanded, setGroupListExpanded] = useState(false);
   const [groupBalanceExpanded, setGroupBalanceExpanded] = useState(false);
+  const [groupBalanceDialogOpen, setGroupBalanceDialogOpen] = useState(false);
   const [activityExpanded, setActivityExpanded] = useState(true);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
@@ -1059,6 +1077,7 @@ const App = () => {
   const [showExpenseSplitSettings, setShowExpenseSplitSettings] = useState(false);
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [commentDraft, setCommentDraft] = useState('');
+  const expenseEditLock = useRef<ExpenseEditLock | null>(null);
   const [editingExpenseId, setEditingExpenseId] = useState<string | null>(null);
   const [viewingExpenseId, setViewingExpenseId] = useState<string | null>(null);
   const [deleteExpenseId, setDeleteExpenseId] = useState<string | null>(null);
@@ -1183,12 +1202,19 @@ const App = () => {
     enabled: selectedGroupId !== null,
   });
   const normalizedExpenseSearch = expenseSearch.trim();
-  const expenseSearchQuery = useQuery({
+  const expenseSearchQuery = useInfiniteQuery({
     queryKey: ['group', selectedGroupId, 'expenses', 'search', normalizedExpenseSearch],
-    queryFn: () =>
+    queryFn: ({ pageParam, signal }) =>
       api<Expense[]>(
-        `groups/${selectedGroupId}/expenses${window.splitproConfig.restUrl.includes('?') ? '&' : '?'}search=${encodeURIComponent(normalizedExpenseSearch)}`,
+        apiPathWithQuery(`groups/${selectedGroupId}/expenses`, {
+          search: normalizedExpenseSearch,
+          offset: String(pageParam),
+        }),
+        { signal },
       ),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, _pages, offset) =>
+      lastPage.length === 100 ? offset + lastPage.length : undefined,
     enabled: selectedGroupId !== null && normalizedExpenseSearch.length > 0,
   });
   const balancesQuery = useQuery({
@@ -1196,14 +1222,32 @@ const App = () => {
     queryFn: () => api<Balance[]>(`groups/${selectedGroupId}/balances`),
     enabled: selectedGroupId !== null,
   });
-  const attachmentsQuery = useQuery({
-    queryKey: ['group', selectedGroupId, 'attachments'],
-    queryFn: () => api<Attachment[]>(`groups/${selectedGroupId}/attachments`),
+  const attachmentsQuery = useInfiniteQuery({
+    queryKey: ['group', selectedGroupId, 'attachments', editingExpenseId],
+    queryFn: ({ pageParam, signal }) =>
+      api<Attachment[]>(
+        apiPathWithQuery(`groups/${selectedGroupId}/expenses/${editingExpenseId}/attachments`, {
+          offset: String(pageParam),
+        }),
+        { signal },
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, _pages, offset) =>
+      lastPage.length === 30 ? offset + lastPage.length : undefined,
     enabled: selectedGroupId !== null && editingExpenseId !== null,
   });
-  const commentsQuery = useQuery({
-    queryKey: ['group', selectedGroupId, 'comments'],
-    queryFn: () => api<Comment[]>(`groups/${selectedGroupId}/comments`),
+  const commentsQuery = useInfiniteQuery({
+    queryKey: ['group', selectedGroupId, 'comments', editingExpenseId],
+    queryFn: ({ pageParam, signal }) =>
+      api<Comment[]>(
+        apiPathWithQuery(`groups/${selectedGroupId}/expenses/${editingExpenseId}/comments`, {
+          offset: String(pageParam),
+        }),
+        { signal },
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, _pages, offset) =>
+      lastPage.length === 30 ? offset + lastPage.length : undefined,
     enabled: selectedGroupId !== null && editingExpenseId !== null,
   });
   const groupAuditQuery = useQuery({
@@ -1240,7 +1284,7 @@ const App = () => {
     const currentUserId = window.splitproConfig.currentUserId;
     const normalizedSearch = normalizedExpenseSearch.toLocaleLowerCase(locale);
     const sourceExpenses = normalizedSearch
-      ? (expenseSearchQuery.data ?? EMPTY_EXPENSES)
+      ? (expenseSearchQuery.data?.pages.flat() ?? EMPTY_EXPENSES)
       : expenses;
     return sourceExpenses.filter((expense) => {
       if (
@@ -1295,8 +1339,8 @@ const App = () => {
       settlementRecipientId,
     ],
   );
-  const attachments = attachmentsQuery.data ?? EMPTY_ATTACHMENTS;
-  const comments = commentsQuery.data ?? EMPTY_COMMENTS;
+  const attachments = attachmentsQuery.data?.pages.flat() ?? EMPTY_ATTACHMENTS;
+  const comments = commentsQuery.data?.pages.flat() ?? EMPTY_COMMENTS;
   const personalBalanceByCurrency = useMemo(() => {
     const totals = new Map<string, { credit: bigint; debt: bigint }>();
     const ensureCurrency = (currency: string) => {
@@ -1673,22 +1717,6 @@ const App = () => {
             Number(balance.user_id) === groupBalanceMemberId ||
             Number(balance.friend_id) === groupBalanceMemberId,
         );
-  const attachmentsByExpense = useMemo(() => {
-    const grouped = new Map<string, Attachment[]>();
-    for (const attachment of attachments) {
-      const current = grouped.get(attachment.expense_id) ?? [];
-      grouped.set(attachment.expense_id, [...current, attachment]);
-    }
-    return grouped;
-  }, [attachments]);
-  const commentsByExpense = useMemo(() => {
-    const grouped = new Map<string, Comment[]>();
-    for (const comment of comments) {
-      const current = grouped.get(comment.expense_id) ?? [];
-      grouped.set(comment.expense_id, [...current, comment]);
-    }
-    return grouped;
-  }, [comments]);
   const detailExpenseId = viewingExpenseId ?? editingExpenseId ?? deleteExpenseId;
   const detailExpense = useQuery({
     queryKey: ['group', selectedGroupId, 'expense-detail', detailExpenseId],
@@ -1731,13 +1759,73 @@ const App = () => {
     }
   }
 
+  const clearExpenseLock = useCallback(() => {
+    if (expenseEditLock.current) {
+      releaseExpenseLock(expenseEditLock.current);
+      expenseEditLock.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!editingExpenseId) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      const lock = expenseEditLock.current;
+      if (lock) {
+        void api(lock.path, {
+          method: 'POST',
+          headers: { 'X-SplitPro-Edit-Lock': lock.token },
+        }).catch((reason: unknown) => {
+          if (
+            expenseEditLock.current === lock &&
+            errorStatus(reason) === 409 &&
+            reason instanceof Error
+          ) {
+            setError(reason.message);
+          }
+        });
+      }
+    }, 30_000);
+    window.addEventListener('pagehide', clearExpenseLock);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', clearExpenseLock);
+    };
+  }, [clearExpenseLock, editingExpenseId]);
+
+  async function loadLockedExpense(path: string, series = false) {
+    const lockPath = `${path}/edit-lock`;
+    const previous = expenseEditLock.current;
+    const lock =
+      previous?.path === lockPath
+        ? previous
+        : { path: lockPath, ...(await api<{ token: string }>(lockPath, { method: 'POST' })) };
+    try {
+      const details = await api<Expense & { participants: ExpenseParticipant[] }>(
+        series ? `${path}/series` : path,
+      );
+      expenseEditLock.current = lock;
+      if (previous && previous !== lock) {
+        releaseExpenseLock(previous);
+      }
+      return details;
+    } catch (reason) {
+      if (lock !== previous) {
+        releaseExpenseLock(lock);
+      }
+      throw reason;
+    }
+  }
+
   const closeExpenseEditor = useCallback(() => {
+    clearExpenseLock();
     setEditingExpenseId(null);
     setViewingExpenseId(null);
     setPaymentAuditOpen(false);
     setSeriesEditMode(false);
     setSeriesDraftExpense(null);
-  }, []);
+  }, [clearExpenseLock]);
 
   useEffect(() => {
     if (
@@ -1747,6 +1835,7 @@ const App = () => {
       !editingExpenseId &&
       !settlementBalance &&
       !balanceDetailMetric &&
+      !groupBalanceDialogOpen &&
       null === groupBalanceMemberId &&
       null === transferTargetGroupId
     ) {
@@ -1763,6 +1852,9 @@ const App = () => {
       setSettlementBalance(null);
       setSettlementGroupId(null);
       setBalanceDetailMetric(null);
+      if (groupBalanceMemberId === null) {
+        setGroupBalanceDialogOpen(false);
+      }
       setGroupBalanceMemberId(null);
       setTransferTargetGroupId(null);
     };
@@ -1773,6 +1865,7 @@ const App = () => {
     closeExpenseEditor,
     editingExpenseId,
     exportMenuOpen,
+    groupBalanceDialogOpen,
     groupBalanceMemberId,
     memberInviteOpen,
     settlementBalance,
@@ -1830,6 +1923,7 @@ const App = () => {
     setMemberInviteOpen(false);
     setGroupListExpanded(false);
     setGroupBalanceExpanded(false);
+    setGroupBalanceDialogOpen(false);
     setActivityExpanded(true);
     closeExpenseSearch();
     setGroupId(id);
@@ -2106,9 +2200,7 @@ const App = () => {
     setBusy(true);
     setError('');
     try {
-      const details = await api<Expense & { participants: ExpenseParticipant[] }>(
-        `groups/${currentGroup.id}/expenses/${expense.id}`,
-      );
+      const details = await loadLockedExpense(`groups/${currentGroup.id}/expenses/${expense.id}`);
       populateExpenseForm(details);
       setCommentDraft('');
       setPaymentAuditOpen(false);
@@ -2241,8 +2333,9 @@ const App = () => {
     setBusy(true);
     setError('');
     try {
-      const details = await api<Expense & { participants: ExpenseParticipant[] }>(
-        `groups/${currentGroup.id}/expenses/${seriesId}/series`,
+      const details = await loadLockedExpense(
+        `groups/${currentGroup.id}/expenses/${seriesId}`,
+        true,
       );
       populateExpenseForm(details);
       setSeriesEditMode(true);
@@ -2260,6 +2353,11 @@ const App = () => {
   async function saveEditedExpense(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!currentGroup || !editingExpenseId || !editingExpense) {
+      return;
+    }
+    const lock = expenseEditLock.current;
+    if (!lock) {
+      setError(t('Die Bearbeitungssperre ist abgelaufen. Öffne die Ausgabe erneut.'));
       return;
     }
     const total = parseAmount(expenseAmount);
@@ -2328,6 +2426,7 @@ const App = () => {
         `groups/${currentGroup.id}/expenses/${editingExpenseId}${updateSeries ? '/series' : ''}`,
         {
           method: 'PUT',
+          headers: { 'X-SplitPro-Edit-Lock': lock.token },
           body: JSON.stringify({
             name: expenseName,
             currency: expenseCurrency,
@@ -2389,10 +2488,12 @@ const App = () => {
     try {
       await api(`groups/${currentGroup.id}/expenses/${deleteExpenseId}`, {
         method: 'DELETE',
+        headers: expenseEditLock.current
+          ? { 'X-SplitPro-Edit-Lock': expenseEditLock.current.token }
+          : undefined,
         body: JSON.stringify({ comment: deleteComment.trim() }),
       });
-      setEditingExpenseId(null);
-      setViewingExpenseId(null);
+      closeExpenseEditor();
       setDeleteExpenseId(null);
       setPaymentAuditOpen(false);
       setSeriesEditMode(false);
@@ -2848,6 +2949,7 @@ const App = () => {
     const defaultPayerId = rawAmount > 0n ? balance.friend_id : balance.user_id;
     const recipientId = rawAmount > 0n ? balance.user_id : balance.friend_id;
     setError('');
+    setGroupBalanceDialogOpen(false);
     setGroupBalanceMemberId(null);
     setSettlementGroupId(balanceGroupId);
     setSettlementBalance(balance);
@@ -2985,6 +3087,83 @@ const App = () => {
       setBusy(false);
     }
   }
+
+  const groupBalanceContent = (
+    <>
+      {transferableTargetsQuery.data && transferableTargetsQuery.data.length > 0 && (
+        <div
+          className="balance-transfer-actions"
+          aria-label={t('Salden in andere Gruppe übertragen')}
+        >
+          {transferableTargetsQuery.data.map((target) => (
+            <button
+              className="secondary-button"
+              key={target.id}
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setGroupBalanceDialogOpen(false);
+                setTransferTargetGroupId(target.id);
+              }}
+            >
+              {t('Umschulden in Gruppe:')} {target.name}
+            </button>
+          ))}
+        </div>
+      )}
+      {balancesQuery.isLoading || membersQuery.isLoading ? (
+        <div className="panel-loading" role="status" aria-label={t('Gruppenbilanz wird geladen')}>
+          <span />
+          <span />
+        </div>
+      ) : simplifiedBalances.length === 0 ? (
+        <p className="empty-state">{t('Alles ausgeglichen.')}</p>
+      ) : (
+        <ul className="group-balance-list">
+          {groupBalanceSummaries.map(({ member, balances: memberBalances }) => (
+            <li key={member.id}>
+              <button
+                className="group-balance-row"
+                type="button"
+                onClick={() => setGroupBalanceMemberId(member.id)}
+                aria-label={t(
+                  '{0}: {1}. Details ansehen.',
+                  member.display_name,
+                  memberBalances.length === 0
+                    ? t('quitt')
+                    : memberBalances
+                        .map(
+                          ([currency, amount]) =>
+                            `${amount > 0n ? t('bekommt') : t('schuldet')} ${money(amount > 0n ? amount : -amount, currency)}`,
+                        )
+                        .join(', '),
+                )}
+              >
+                <span className="group-balance-member-name">{member.display_name}</span>
+                <span className="group-balance-member-values">
+                  {memberBalances.length === 0 ? (
+                    <span className="group-balance-zero">{t('Quitt')}</span>
+                  ) : (
+                    memberBalances.map(([currency, amount]) => (
+                      <span key={currency}>
+                        {amount > 0n ? t('bekommt') : t('schuldet')}{' '}
+                        <span className={amount > 0n ? 'balance-credit' : 'balance-debit'}>
+                          {money(amount > 0n ? amount : -amount, currency)}
+                        </span>
+                      </span>
+                    ))
+                  )}
+                </span>
+                <span className="group-balance-chevron" aria-hidden="true">
+                  ›
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
 
   if (loading) {
     return <main className="screen-message">{t('SplitPro wird geladen …')}</main>;
@@ -3853,17 +4032,19 @@ const App = () => {
                         busy={busy}
                         onAdd={addMember}
                       />
-                      <button
-                        className="secondary-button new-member-button"
-                        type="button"
-                        onClick={() => {
-                          setError('');
-                          setMemberInviteOpen(true);
-                        }}
-                      >
-                        {t('Per E-Mail einladen')}
-                      </button>
-                      {memberInviteOpen && (
+                      {window.splitproConfig.canInviteNewMembers && (
+                        <button
+                          className="secondary-button new-member-button"
+                          type="button"
+                          onClick={() => {
+                            setError('');
+                            setMemberInviteOpen(true);
+                          }}
+                        >
+                          {t('Per E-Mail einladen')}
+                        </button>
+                      )}
+                      {window.splitproConfig.canInviteNewMembers && memberInviteOpen && (
                         <div className="modal-backdrop" role="presentation">
                           <form
                             className="app-modal new-member-modal"
@@ -4085,7 +4266,12 @@ const App = () => {
                 </div>
               )}
               {!showGroupSettingsMenu && (
-                <a className="own-balance-card" href="#group-balances">
+                <button
+                  className="own-balance-card"
+                  type="button"
+                  aria-haspopup="dialog"
+                  onClick={() => setGroupBalanceDialogOpen(true)}
+                >
                   <span className="own-balance-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24" focusable="false">
                       <path d="M12 3v18M5 7h14M7 7l-4 8h8L7 7Zm10 0-4 8h8l-4-8ZM8 21h8" />
@@ -4096,7 +4282,7 @@ const App = () => {
                     {ownBalanceValue}
                   </span>
                   <span className="own-balance-link">{t('Bilanz ansehen')}</span>
-                </a>
+                </button>
               )}
               {showExpenseForm && (
                 <div
@@ -4522,229 +4708,46 @@ const App = () => {
                           >
                             {groupAuditOpen ? t('Buchungen') : t('Änderungen')}
                           </button>
-                          {!expensesQuery.isLoading && expenses.length > 0 && (
-                            <button
-                              className="secondary-button compact-button"
-                              type="button"
-                              aria-pressed={expenseFilter === 'mine'}
-                              onClick={() =>
-                                setExpenseFilter(expenseFilter === 'mine' ? 'all' : 'mine')
-                              }
-                            >
-                              {expenseFilter === 'mine' ? t('Alle') : t('Meine')}
-                            </button>
+                          {!groupAuditOpen && (
+                            <>
+                              {!expensesQuery.isLoading && expenses.length > 0 && (
+                                <button
+                                  className="secondary-button compact-button"
+                                  type="button"
+                                  aria-pressed={expenseFilter === 'mine'}
+                                  onClick={() =>
+                                    setExpenseFilter(expenseFilter === 'mine' ? 'all' : 'mine')
+                                  }
+                                >
+                                  {expenseFilter === 'mine' ? t('Alle') : t('Meine')}
+                                </button>
+                              )}
+                              <button
+                                className="icon-button expense-search-toggle"
+                                type="button"
+                                ref={expenseSearchToggle}
+                                aria-label={t('Zahlungen suchen')}
+                                title={
+                                  expenseSearchOpen ? t('Suche schließen') : t('Zahlungen suchen')
+                                }
+                                aria-expanded={expenseSearchOpen}
+                                aria-controls="expense-search-panel"
+                                onClick={() =>
+                                  expenseSearchOpen
+                                    ? closeExpenseSearch()
+                                    : setExpenseSearchOpen(true)
+                                }
+                              >
+                                <svg viewBox="0 0 24 24" aria-hidden="true">
+                                  <circle cx="10.5" cy="10.5" r="5.5" />
+                                  <path d="m15 15 4 4" />
+                                </svg>
+                              </button>
+                            </>
                           )}
-                          <button
-                            className="icon-button expense-search-toggle"
-                            type="button"
-                            ref={expenseSearchToggle}
-                            aria-label={t('Zahlungen suchen')}
-                            title={expenseSearchOpen ? t('Suche schließen') : t('Zahlungen suchen')}
-                            aria-expanded={expenseSearchOpen}
-                            aria-controls="expense-search-panel"
-                            onClick={() =>
-                              expenseSearchOpen ? closeExpenseSearch() : setExpenseSearchOpen(true)
-                            }
-                          >
-                            <svg viewBox="0 0 24 24" aria-hidden="true">
-                              <circle cx="10.5" cy="10.5" r="5.5" />
-                              <path d="m15 15 4 4" />
-                            </svg>
-                          </button>
                         </div>
                       </div>
-                      <div id="expense-search-panel" hidden={!expenseSearchOpen}>
-                        {expenseSearchOpen && (
-                          <input
-                            className="expense-search"
-                            type="search"
-                            aria-label={t('Zahlungen suchen')}
-                            placeholder={t('Zahlung suchen')}
-                            autoFocus
-                            value={expenseSearch}
-                            onChange={(event) => setExpenseSearch(event.target.value)}
-                            onKeyDown={(event) => {
-                              if (event.key === 'Escape') {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                closeExpenseSearch();
-                                expenseSearchToggle.current?.focus();
-                              }
-                            }}
-                          />
-                        )}
-                      </div>
-                      {expensesQuery.isLoading ||
-                      (normalizedExpenseSearch.length > 0 && expenseSearchQuery.isLoading) ? (
-                        <div
-                          className="panel-loading"
-                          role="status"
-                          aria-label={t('Zahlungen werden geladen')}
-                        >
-                          <span />
-                          <span />
-                          <span />
-                        </div>
-                      ) : expensesQuery.isError ||
-                        (normalizedExpenseSearch.length > 0 && expenseSearchQuery.isError) ? (
-                        <p className="empty-state" role="alert">
-                          {expenseLoadError instanceof Error
-                            ? expenseLoadError.message
-                            : t('Zahlungen konnten nicht geladen werden.')}
-                        </p>
-                      ) : expenses.length === 0 && normalizedExpenseSearch.length === 0 ? (
-                        <p className="empty-state">{t('Noch keine Zahlungen in dieser Gruppe.')}</p>
-                      ) : visibleExpenses.length === 0 ? (
-                        <p className="empty-state">
-                          {normalizedExpenseSearch
-                            ? t('Keine passenden Zahlungen.')
-                            : t('Keine Zahlungen mit dir.')}
-                        </p>
-                      ) : (
-                        <>
-                          <ul className="expense-list">
-                            {expenseMonthGroups.map(([monthKey, month]) => (
-                              <li className="expense-month-group" key={monthKey}>
-                                <h3>{month.label}</h3>
-                                <ul>
-                                  {month.expenses.map((expense, index) => {
-                                    const day = expense.expense_date.slice(0, 10);
-                                    const startsDay =
-                                      index === 0 ||
-                                      month.expenses[index - 1]?.expense_date.slice(0, 10) !== day;
-                                    const personal = expensePersonalSummary(
-                                      expense,
-                                      window.splitproConfig.currentUserId,
-                                      memberNames,
-                                    );
-                                    const paymentType = expense.repeat_interval
-                                      ? 'recurring'
-                                      : expense.split_type === 'SETTLEMENT'
-                                        ? 'payment'
-                                        : 'expense';
-                                    const expenseLabel = displayExpenseName(expense);
-                                    const dateParts = expenseDateParts(expense.expense_date);
-                                    const frequency = expense.repeat_interval
-                                      ? recurrenceLabel(expense.repeat_interval).replace(
-                                          /^./,
-                                          (letter) => letter.toLocaleUpperCase(locale),
-                                        )
-                                      : null;
-                                    return (
-                                      <li key={expense.id}>
-                                        {startsDay && (
-                                          <h4 className="mobile-expense-day">
-                                            {expenseDayHeading(day, index === 0)}
-                                          </h4>
-                                        )}
-                                        <button
-                                          className="expense-row-trigger"
-                                          type="button"
-                                          aria-label={t(
-                                            '{0}, {1}. {2}{3}Details öffnen.',
-                                            expenseLabel,
-                                            expenseDateLabel(expense.expense_date),
-                                            frequency
-                                              ? `${t('Wiederholung: {0}.', frequency)} `
-                                              : '',
-                                            expense.split_type === 'SETTLEMENT'
-                                              ? `${personal.payerLabel}. `
-                                              : '',
-                                          )}
-                                          aria-description={`${personal.payerLabel}. ${money(expense.amount, expense.currency)}${personal.relationLabel ? `. ${personal.relationLabel}: ${money(personal.relationAmount, expense.currency)}` : ''}`}
-                                          onClick={() => setViewingExpenseId(expense.id)}
-                                        >
-                                          <span className="expense-date-badge">
-                                            <span>{dateParts.day}</span>
-                                            {dateParts.month && <small>{dateParts.month}</small>}
-                                          </span>
-                                          <span className="expense-title">
-                                            {paymentType !== 'expense' && (
-                                              <span
-                                                className={`expense-type-icon expense-type-icon-${paymentType}`}
-                                                aria-hidden="true"
-                                              >
-                                                {paymentType === 'payment' ? (
-                                                  <svg viewBox="0 0 24 24" focusable="false">
-                                                    <path d="M4 12h15m0 0-5-5m5 5-5 5" />
-                                                  </svg>
-                                                ) : (
-                                                  <svg viewBox="0 0 24 24" focusable="false">
-                                                    <path d="M20 7v5h-5M4 17v-5h5" />
-                                                    <path d="M5.6 9a7 7 0 0 1 11.6-2L20 12M4 12l2.8 5a7 7 0 0 0 11.6-2" />
-                                                  </svg>
-                                                )}
-                                              </span>
-                                            )}
-                                            <span className="expense-title-copy">
-                                              <strong className="expense-name-text">
-                                                {expenseLabel}
-                                                {expense.has_receipt && <ReceiptIndicator />}
-                                              </strong>
-                                              <small className="mobile-expense-payer">
-                                                {personal.compactPayerLabel}
-                                              </small>
-                                              {frequency && (
-                                                <span className="recurrence-label">
-                                                  {frequency}
-                                                </span>
-                                              )}
-                                            </span>
-                                          </span>
-                                          <span className="expense-personal">
-                                            <span className="expense-personal-item">
-                                              <small>{personal.payerLabel}</small>
-                                              <strong>
-                                                {money(
-                                                  expense.original_amount ?? expense.amount,
-                                                  expense.original_currency ?? expense.currency,
-                                                )}
-                                              </strong>
-                                            </span>
-                                            {personal.relationLabel && (
-                                              <span className="expense-personal-item">
-                                                <small>{personal.relationLabel}</small>
-                                                <strong className={personal.relationTone}>
-                                                  <span className="mobile-expense-sign">
-                                                    {personal.relationTone === 'balance-credit'
-                                                      ? '+'
-                                                      : '−'}
-                                                  </span>
-                                                  {money(personal.relationAmount, expense.currency)}
-                                                </strong>
-                                              </span>
-                                            )}
-                                          </span>
-                                          {expense.original_amount && expense.original_currency && (
-                                            <small className="fx-expense-note">
-                                              {money(expense.amount, expense.currency)}{' '}
-                                              {t('umgerechnet')}
-                                            </small>
-                                          )}
-                                        </button>
-                                      </li>
-                                    );
-                                  })}
-                                </ul>
-                              </li>
-                            ))}
-                          </ul>
-                          <p className="mobile-expense-legend">
-                            {t('Betrag mit Vorzeichen: dein Saldo aus dem Eintrag.')}
-                          </p>
-                          {!normalizedExpenseSearch && canLoadOlderExpenses && (
-                            <button
-                              className="secondary-button load-older-expenses"
-                              type="button"
-                              disabled={loadingOlderExpenses}
-                              onClick={() => void loadOlderExpenses()}
-                            >
-                              {loadingOlderExpenses ? t('Lädt …') : t('Ältere Zahlungen laden')}
-                            </button>
-                          )}
-                        </>
-                      )}
-                      {groupAuditOpen && (
+                      {groupAuditOpen ? (
                         <section
                           className="group-audit-panel"
                           aria-label={t('Änderungsprotokoll der Gruppe')}
@@ -4757,6 +4760,219 @@ const App = () => {
                             memberNames={memberNames}
                           />
                         </section>
+                      ) : (
+                        <>
+                          <div id="expense-search-panel" hidden={!expenseSearchOpen}>
+                            {expenseSearchOpen && (
+                              <input
+                                className="expense-search"
+                                type="search"
+                                aria-label={t('Zahlungen suchen')}
+                                placeholder={t('Zahlung suchen')}
+                                autoFocus
+                                value={expenseSearch}
+                                onChange={(event) => setExpenseSearch(event.target.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    closeExpenseSearch();
+                                    expenseSearchToggle.current?.focus();
+                                  }
+                                }}
+                              />
+                            )}
+                          </div>
+                          {expensesQuery.isLoading ||
+                          (normalizedExpenseSearch.length > 0 && expenseSearchQuery.isLoading) ? (
+                            <div
+                              className="panel-loading"
+                              role="status"
+                              aria-label={t('Zahlungen werden geladen')}
+                            >
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                          ) : expensesQuery.isError ||
+                            (normalizedExpenseSearch.length > 0 && expenseSearchQuery.isError) ? (
+                            <p className="empty-state" role="alert">
+                              {expenseLoadError instanceof Error
+                                ? expenseLoadError.message
+                                : t('Zahlungen konnten nicht geladen werden.')}
+                            </p>
+                          ) : expenses.length === 0 && normalizedExpenseSearch.length === 0 ? (
+                            <p className="empty-state">
+                              {t('Noch keine Zahlungen in dieser Gruppe.')}
+                            </p>
+                          ) : visibleExpenses.length === 0 ? (
+                            <p className="empty-state">
+                              {normalizedExpenseSearch
+                                ? t('Keine passenden Zahlungen.')
+                                : t('Keine Zahlungen mit dir.')}
+                            </p>
+                          ) : (
+                            <>
+                              <ul className="expense-list">
+                                {expenseMonthGroups.map(([monthKey, month]) => (
+                                  <li className="expense-month-group" key={monthKey}>
+                                    <h3>{month.label}</h3>
+                                    <ul>
+                                      {month.expenses.map((expense, index) => {
+                                        const day = expense.expense_date.slice(0, 10);
+                                        const startsDay =
+                                          index === 0 ||
+                                          month.expenses[index - 1]?.expense_date.slice(0, 10) !==
+                                            day;
+                                        const personal = expensePersonalSummary(
+                                          expense,
+                                          window.splitproConfig.currentUserId,
+                                          memberNames,
+                                        );
+                                        const paymentType = expense.repeat_interval
+                                          ? 'recurring'
+                                          : expense.split_type === 'SETTLEMENT'
+                                            ? 'payment'
+                                            : 'expense';
+                                        const expenseLabel = displayExpenseName(expense);
+                                        const dateParts = expenseDateParts(expense.expense_date);
+                                        const frequency = expense.repeat_interval
+                                          ? recurrenceLabel(expense.repeat_interval).replace(
+                                              /^./,
+                                              (letter) => letter.toLocaleUpperCase(locale),
+                                            )
+                                          : null;
+                                        return (
+                                          <li key={expense.id}>
+                                            {startsDay && (
+                                              <h4 className="mobile-expense-day">
+                                                {expenseDayHeading(day, index === 0)}
+                                              </h4>
+                                            )}
+                                            <button
+                                              className="expense-row-trigger"
+                                              type="button"
+                                              aria-label={t(
+                                                '{0}, {1}. {2}{3}Details öffnen.',
+                                                expenseLabel,
+                                                expenseDateLabel(expense.expense_date),
+                                                frequency
+                                                  ? `${t('Wiederholung: {0}.', frequency)} `
+                                                  : '',
+                                                expense.split_type === 'SETTLEMENT'
+                                                  ? `${personal.payerLabel}. `
+                                                  : '',
+                                              )}
+                                              aria-description={`${personal.payerLabel}. ${money(expense.amount, expense.currency)}${personal.relationLabel ? `. ${personal.relationLabel}: ${money(personal.relationAmount, expense.currency)}` : ''}`}
+                                              onClick={() => setViewingExpenseId(expense.id)}
+                                            >
+                                              <span className="expense-date-badge">
+                                                <span>{dateParts.day}</span>
+                                                {dateParts.month && (
+                                                  <small>{dateParts.month}</small>
+                                                )}
+                                              </span>
+                                              <span className="expense-title">
+                                                {paymentType !== 'expense' && (
+                                                  <span
+                                                    className={`expense-type-icon expense-type-icon-${paymentType}`}
+                                                    aria-hidden="true"
+                                                  >
+                                                    {paymentType === 'payment' ? (
+                                                      <svg viewBox="0 0 24 24" focusable="false">
+                                                        <path d="M4 12h15m0 0-5-5m5 5-5 5" />
+                                                      </svg>
+                                                    ) : (
+                                                      <svg viewBox="0 0 24 24" focusable="false">
+                                                        <path d="M20 7v5h-5M4 17v-5h5" />
+                                                        <path d="M5.6 9a7 7 0 0 1 11.6-2L20 12M4 12l2.8 5a7 7 0 0 0 11.6-2" />
+                                                      </svg>
+                                                    )}
+                                                  </span>
+                                                )}
+                                                <span className="expense-title-copy">
+                                                  <strong className="expense-name-text">
+                                                    {expenseLabel}
+                                                    {expense.has_receipt && <ReceiptIndicator />}
+                                                  </strong>
+                                                  <small className="mobile-expense-payer">
+                                                    {personal.compactPayerLabel}
+                                                  </small>
+                                                  {frequency && (
+                                                    <span className="recurrence-label">
+                                                      {frequency}
+                                                    </span>
+                                                  )}
+                                                </span>
+                                              </span>
+                                              <span className="expense-personal">
+                                                <span className="expense-personal-item">
+                                                  <small>{personal.payerLabel}</small>
+                                                  <strong>
+                                                    {money(
+                                                      expense.original_amount ?? expense.amount,
+                                                      expense.original_currency ?? expense.currency,
+                                                    )}
+                                                  </strong>
+                                                </span>
+                                                {personal.relationLabel && (
+                                                  <span className="expense-personal-item">
+                                                    <small>{personal.relationLabel}</small>
+                                                    <strong className={personal.relationTone}>
+                                                      <span className="mobile-expense-sign">
+                                                        {personal.relationTone === 'balance-credit'
+                                                          ? '+'
+                                                          : '−'}
+                                                      </span>
+                                                      {money(
+                                                        personal.relationAmount,
+                                                        expense.currency,
+                                                      )}
+                                                    </strong>
+                                                  </span>
+                                                )}
+                                              </span>
+                                              {expense.original_amount &&
+                                                expense.original_currency && (
+                                                  <small className="fx-expense-note">
+                                                    {money(expense.amount, expense.currency)}{' '}
+                                                    {t('umgerechnet')}
+                                                  </small>
+                                                )}
+                                            </button>
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  </li>
+                                ))}
+                              </ul>
+                              <p className="mobile-expense-legend">
+                                {t('Betrag mit Vorzeichen: dein Saldo aus dem Eintrag.')}
+                              </p>
+                            </>
+                          )}
+                          {(normalizedExpenseSearch
+                            ? expenseSearchQuery.hasNextPage
+                            : canLoadOlderExpenses) && (
+                            <button
+                              className="secondary-button load-older-expenses"
+                              type="button"
+                              disabled={
+                                loadingOlderExpenses || expenseSearchQuery.isFetchingNextPage
+                              }
+                              onClick={() =>
+                                normalizedExpenseSearch
+                                  ? void expenseSearchQuery.fetchNextPage()
+                                  : void loadOlderExpenses()
+                              }
+                            >
+                              {loadingOlderExpenses || expenseSearchQuery.isFetchingNextPage
+                                ? t('Lädt …')
+                                : t('Ältere Zahlungen laden')}
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </section>
@@ -4776,86 +4992,7 @@ const App = () => {
                       <div className="panel-heading">
                         <span className="eyebrow">{t('GRUPPENBILANZ')}</span>
                       </div>
-                      {transferableTargetsQuery.data &&
-                        transferableTargetsQuery.data.length > 0 && (
-                          <div
-                            className="balance-transfer-actions"
-                            aria-label={t('Salden in andere Gruppe übertragen')}
-                          >
-                            {transferableTargetsQuery.data.map((target) => (
-                              <button
-                                className="secondary-button"
-                                key={target.id}
-                                type="button"
-                                disabled={busy}
-                                onClick={() => setTransferTargetGroupId(target.id)}
-                              >
-                                {t('Umschulden in Gruppe:')} {target.name}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      {balancesQuery.isLoading || membersQuery.isLoading ? (
-                        <div
-                          className="panel-loading"
-                          role="status"
-                          aria-label={t('Gruppenbilanz wird geladen')}
-                        >
-                          <span />
-                          <span />
-                        </div>
-                      ) : simplifiedBalances.length === 0 ? (
-                        <p className="empty-state">{t('Alles ausgeglichen.')}</p>
-                      ) : (
-                        <ul className="group-balance-list">
-                          {groupBalanceSummaries.map(({ member, balances: memberBalances }) => (
-                            <li key={member.id}>
-                              <button
-                                className="group-balance-row"
-                                type="button"
-                                onClick={() => setGroupBalanceMemberId(member.id)}
-                                aria-label={t(
-                                  '{0}: {1}. Details ansehen.',
-                                  member.display_name,
-                                  memberBalances.length === 0
-                                    ? t('quitt')
-                                    : memberBalances
-                                        .map(
-                                          ([currency, amount]) =>
-                                            `${amount > 0n ? t('bekommt') : t('schuldet')} ${money(amount > 0n ? amount : -amount, currency)}`,
-                                        )
-                                        .join(', '),
-                                )}
-                              >
-                                <span className="group-balance-member-name">
-                                  {member.display_name}
-                                </span>
-                                <span className="group-balance-member-values">
-                                  {memberBalances.length === 0 ? (
-                                    <span className="group-balance-zero">{t('Quitt')}</span>
-                                  ) : (
-                                    memberBalances.map(([currency, amount]) => (
-                                      <span key={currency}>
-                                        {amount > 0n ? t('bekommt') : t('schuldet')}{' '}
-                                        <span
-                                          className={
-                                            amount > 0n ? 'balance-credit' : 'balance-debit'
-                                          }
-                                        >
-                                          {money(amount > 0n ? amount : -amount, currency)}
-                                        </span>
-                                      </span>
-                                    ))
-                                  )}
-                                </span>
-                                <span className="group-balance-chevron" aria-hidden="true">
-                                  ›
-                                </span>
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
+                      {!groupBalanceDialogOpen && groupBalanceContent}
                     </div>
                   </section>
                 </div>
@@ -5555,9 +5692,9 @@ const App = () => {
                 <p className="form-hint" role="status">
                   {t('Belege werden geladen …')}
                 </p>
-              ) : (attachmentsByExpense.get(editingExpense.id) ?? []).length ? (
+              ) : attachments.length ? (
                 <ul className="modal-attachment-list">
-                  {(attachmentsByExpense.get(editingExpense.id) ?? []).map((attachment) => (
+                  {attachments.map((attachment) => (
                     <li key={attachment.id}>
                       <a className="receipt-link" href={attachment.download_url}>
                         {attachment.original_name}
@@ -5566,6 +5703,16 @@ const App = () => {
                   ))}
                 </ul>
               ) : null}
+              {attachmentsQuery.hasNextPage && (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={attachmentsQuery.isFetchingNextPage}
+                  onClick={() => void attachmentsQuery.fetchNextPage()}
+                >
+                  {t('Weitere Belege laden')}
+                </button>
+              )}
               {!currentGroup?.archived_at && (
                 <label
                   className="receipt-upload-label modal-upload-label receipt-icon-button"
@@ -5592,22 +5739,30 @@ const App = () => {
               )}
             </section>
             <section className="modal-section" aria-label={t('Kommentare')}>
-              {(commentsByExpense.get(editingExpense.id) ?? []).length > 0 && (
-                <h3>{t('Kommentare')}</h3>
-              )}
+              {comments.length > 0 && <h3>{t('Kommentare')}</h3>}
               {commentsQuery.isLoading ? (
                 <p className="form-hint" role="status">
                   {t('Kommentare werden geladen …')}
                 </p>
-              ) : (commentsByExpense.get(editingExpense.id) ?? []).length ? (
+              ) : comments.length ? (
                 <ul className="modal-comment-list">
-                  {(commentsByExpense.get(editingExpense.id) ?? []).map((comment) => (
+                  {comments.map((comment) => (
                     <li className="expense-comment" key={comment.id}>
                       <strong>{comment.author_name}</strong> {comment.body}
                     </li>
                   ))}
                 </ul>
               ) : null}
+              {commentsQuery.hasNextPage && (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={commentsQuery.isFetchingNextPage}
+                  onClick={() => void commentsQuery.fetchNextPage()}
+                >
+                  {t('Weitere Kommentare laden')}
+                </button>
+              )}
               {!currentGroup?.archived_at && (
                 <form
                   className="comment-form modal-comment-form"
@@ -5656,6 +5811,38 @@ const App = () => {
                 />
               )}
             </section>
+          </section>
+        </div>
+      )}
+      {groupBalanceDialogOpen && !selectedGroupBalanceMember && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setGroupBalanceDialogOpen(false);
+            }
+          }}
+        >
+          <section
+            className="app-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="group-balance-dialog-title"
+          >
+            <div className="modal-heading">
+              <h2 id="group-balance-dialog-title">{t('Gruppenbilanz')}</h2>
+              <button
+                className="icon-button modal-close"
+                type="button"
+                aria-label={t('Dialog schließen')}
+                autoFocus
+                onClick={() => setGroupBalanceDialogOpen(false)}
+              >
+                <CloseIcon />
+              </button>
+            </div>
+            {groupBalanceContent}
           </section>
         </div>
       )}
